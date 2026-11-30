@@ -12,6 +12,8 @@
 # capability secret, so the link file is mode 600.
 
 PLAK_SANDBOX_TRANSFER_TIMEOUT="${PLAK_SANDBOX_TRANSFER_TIMEOUT:-600}"
+PLAK_SANDBOX_UPLOAD_TIMEOUT="${PLAK_SANDBOX_UPLOAD_TIMEOUT:-900}"
+PLAK_SANDBOX_IMPORT_TIMEOUT="${PLAK_SANDBOX_IMPORT_TIMEOUT:-1800}"
 PLAK_SANDBOX_TRANSFER_POLL="${PLAK_SANDBOX_TRANSFER_POLL:-3}"
 PLAK_SANDBOX_TRANSFER_MIN_REMAINING="${PLAK_SANDBOX_TRANSFER_MIN_REMAINING:-15}"
 
@@ -225,10 +227,11 @@ plak_sandbox_transfer_create_export() {
 # Poll a transfer until it is ready. Sets:
 #   PLAK_SANDBOX_TRANSFER_ID / _STATUS / _DOWNLOAD_URL / _SHA256 / _SIZE
 plak_sandbox_transfer_wait() {
-    local site="$1" id="$2" base uuid deadline now body status retry
+    local site="$1" id="$2" expect="${3:-ready}" timeout="${4:-$PLAK_SANDBOX_TRANSFER_TIMEOUT}"
+    local base uuid deadline now body status retry
     base=$(plak_sandbox_link_base "$site")
     uuid=$(plak_sandbox_link_value "$site" "sandbox.uuid")
-    deadline=$(( $(date +%s) + PLAK_SANDBOX_TRANSFER_TIMEOUT ))
+    deadline=$(( $(date +%s) + timeout ))
     PLAK_SANDBOX_TRANSFER_ID="$id"
     PLAK_SANDBOX_TRANSFER_STATUS=""
     PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL=""
@@ -244,7 +247,7 @@ plak_sandbox_transfer_wait() {
                     case "$retry" in ''|*[!0-9]*) retry=5 ;; esac
                     sleep "$retry"
                     now=$(date +%s)
-                    [ "$now" -lt "$deadline" ] || { plak_ui_error "Sandbox transfer did not finish within ${PLAK_SANDBOX_TRANSFER_TIMEOUT}s."; return 1; }
+                    [ "$now" -lt "$deadline" ] || { plak_ui_error "Sandbox transfer did not finish within ${timeout}s."; return 1; }
                     continue
                     ;;
                 *)
@@ -256,12 +259,20 @@ plak_sandbox_transfer_wait() {
             status=$(plak_connect_json_get "$body" "transfer.status")
             case "$status" in
                 ready)
-                    PLAK_SANDBOX_TRANSFER_STATUS="$status"
-                    PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL=$(plak_connect_json_get "$body" "transfer.download_url")
-                    PLAK_SANDBOX_TRANSFER_SHA256=$(plak_connect_json_get "$body" "transfer.sha256")
-                    PLAK_SANDBOX_TRANSFER_SIZE=$(plak_connect_json_get "$body" "transfer.size_bytes")
-                    [ -n "$PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL" ] || { plak_ui_error "Sandbox transfer is ready but has no download URL."; return 1; }
-                    return 0
+                    if [ "$expect" = "ready" ]; then
+                        PLAK_SANDBOX_TRANSFER_STATUS="$status"
+                        PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL=$(plak_connect_json_get "$body" "transfer.download_url")
+                        PLAK_SANDBOX_TRANSFER_SHA256=$(plak_connect_json_get "$body" "transfer.sha256")
+                        PLAK_SANDBOX_TRANSFER_SIZE=$(plak_connect_json_get "$body" "transfer.size_bytes")
+                        [ -n "$PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL" ] || { plak_ui_error "Sandbox transfer is ready but has no download URL."; return 1; }
+                        return 0
+                    fi
+                    ;;
+                completed)
+                    if [ "$expect" = "completed" ]; then
+                        PLAK_SANDBOX_TRANSFER_STATUS="$status"
+                        return 0
+                    fi
                     ;;
                 failed|expired|cancelled)
                     local code message
@@ -293,7 +304,7 @@ plak_sandbox_transfer_wait() {
 
         now=$(date +%s)
         if [ "$now" -ge "$deadline" ]; then
-            plak_ui_error "Sandbox transfer did not finish within ${PLAK_SANDBOX_TRANSFER_TIMEOUT}s."
+            plak_ui_error "Sandbox transfer did not finish within ${timeout}s."
             return 1
         fi
         sleep "$PLAK_SANDBOX_TRANSFER_POLL"

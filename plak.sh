@@ -1275,6 +1275,8 @@ plak_remote_choose_ssh() {
 # capability secret, so the link file is mode 600.
 
 PLAK_SANDBOX_TRANSFER_TIMEOUT="${PLAK_SANDBOX_TRANSFER_TIMEOUT:-600}"
+PLAK_SANDBOX_UPLOAD_TIMEOUT="${PLAK_SANDBOX_UPLOAD_TIMEOUT:-900}"
+PLAK_SANDBOX_IMPORT_TIMEOUT="${PLAK_SANDBOX_IMPORT_TIMEOUT:-1800}"
 PLAK_SANDBOX_TRANSFER_POLL="${PLAK_SANDBOX_TRANSFER_POLL:-3}"
 PLAK_SANDBOX_TRANSFER_MIN_REMAINING="${PLAK_SANDBOX_TRANSFER_MIN_REMAINING:-15}"
 
@@ -1488,10 +1490,11 @@ plak_sandbox_transfer_create_export() {
 # Poll a transfer until it is ready. Sets:
 #   PLAK_SANDBOX_TRANSFER_ID / _STATUS / _DOWNLOAD_URL / _SHA256 / _SIZE
 plak_sandbox_transfer_wait() {
-    local site="$1" id="$2" base uuid deadline now body status retry
+    local site="$1" id="$2" expect="${3:-ready}" timeout="${4:-$PLAK_SANDBOX_TRANSFER_TIMEOUT}"
+    local base uuid deadline now body status retry
     base=$(plak_sandbox_link_base "$site")
     uuid=$(plak_sandbox_link_value "$site" "sandbox.uuid")
-    deadline=$(( $(date +%s) + PLAK_SANDBOX_TRANSFER_TIMEOUT ))
+    deadline=$(( $(date +%s) + timeout ))
     PLAK_SANDBOX_TRANSFER_ID="$id"
     PLAK_SANDBOX_TRANSFER_STATUS=""
     PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL=""
@@ -1507,7 +1510,7 @@ plak_sandbox_transfer_wait() {
                     case "$retry" in ''|*[!0-9]*) retry=5 ;; esac
                     sleep "$retry"
                     now=$(date +%s)
-                    [ "$now" -lt "$deadline" ] || { plak_ui_error "Sandbox transfer did not finish within ${PLAK_SANDBOX_TRANSFER_TIMEOUT}s."; return 1; }
+                    [ "$now" -lt "$deadline" ] || { plak_ui_error "Sandbox transfer did not finish within ${timeout}s."; return 1; }
                     continue
                     ;;
                 *)
@@ -1519,12 +1522,20 @@ plak_sandbox_transfer_wait() {
             status=$(plak_connect_json_get "$body" "transfer.status")
             case "$status" in
                 ready)
-                    PLAK_SANDBOX_TRANSFER_STATUS="$status"
-                    PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL=$(plak_connect_json_get "$body" "transfer.download_url")
-                    PLAK_SANDBOX_TRANSFER_SHA256=$(plak_connect_json_get "$body" "transfer.sha256")
-                    PLAK_SANDBOX_TRANSFER_SIZE=$(plak_connect_json_get "$body" "transfer.size_bytes")
-                    [ -n "$PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL" ] || { plak_ui_error "Sandbox transfer is ready but has no download URL."; return 1; }
-                    return 0
+                    if [ "$expect" = "ready" ]; then
+                        PLAK_SANDBOX_TRANSFER_STATUS="$status"
+                        PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL=$(plak_connect_json_get "$body" "transfer.download_url")
+                        PLAK_SANDBOX_TRANSFER_SHA256=$(plak_connect_json_get "$body" "transfer.sha256")
+                        PLAK_SANDBOX_TRANSFER_SIZE=$(plak_connect_json_get "$body" "transfer.size_bytes")
+                        [ -n "$PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL" ] || { plak_ui_error "Sandbox transfer is ready but has no download URL."; return 1; }
+                        return 0
+                    fi
+                    ;;
+                completed)
+                    if [ "$expect" = "completed" ]; then
+                        PLAK_SANDBOX_TRANSFER_STATUS="$status"
+                        return 0
+                    fi
                     ;;
                 failed|expired|cancelled)
                     local code message
@@ -1556,7 +1567,7 @@ plak_sandbox_transfer_wait() {
 
         now=$(date +%s)
         if [ "$now" -ge "$deadline" ]; then
-            plak_ui_error "Sandbox transfer did not finish within ${PLAK_SANDBOX_TRANSFER_TIMEOUT}s."
+            plak_ui_error "Sandbox transfer did not finish within ${timeout}s."
             return 1
         fi
         sleep "$PLAK_SANDBOX_TRANSFER_POLL"
@@ -16107,8 +16118,9 @@ never deletes sites; they expire automatically and the admin cleans them up.
 
 `plak sandbox link` makes the sandbox the active target of a local WordPress
 site. `plak pull <local-site>` downloads the sandbox over HTTPS and restores it
-locally. Push to a sandbox is reserved for phase 2; switch back to a production
-remote with 'plak remote attach' before pushing.
+locally; `plak push <local-site>` uploads the local backup over HTTPS and
+restores it in the sandbox. Switch back to a production remote with
+'plak remote attach' before pushing there.
 
 Panel writes need the sandboxes:read/write scopes. Current pairing grants them
 by default; if a manual key was created without them, create a key with those
@@ -18235,6 +18247,7 @@ plak_sandbox_links() {
 # one used by SSH pulls.
 plak_sandbox_pull() {
     local site="$1" yes="${2:-0}" proxy_uploads="${3:-false}" dry_run="${4:-0}"
+    plak_sandbox_require_deps || return 1
     if [ "$proxy_uploads" = "true" ]; then
         plak_ui_error "--proxy-uploads only applies to SSH WordPress pulls, not sandboxes."
         return 1
@@ -18335,6 +18348,111 @@ plak_sandbox_pull() {
 
     plak_ui_success "Sandbox pulled into ${site}.localhost."
     echo "URL: $local_url"
+}
+
+# Push a local WordPress site into an existing sandbox through the import API.
+# The local backup and archive stay local; the sandbox service validates and
+# restores them as its system user.
+plak_sandbox_push() {
+    local site="$1" yes="${2:-0}" dry_run="${3:-0}"
+    plak_sandbox_require_deps || return 1
+
+    if [ "$dry_run" -eq 1 ]; then
+        plak_ui_error "--dry-run is only available for static SSH pushes."
+        return 1
+    fi
+    if ! plak_sandbox_link_active "$site"; then
+        plak_ui_error "Site '$site' is not linked to a sandbox."
+        return 1
+    fi
+
+    plak_sandbox_revalidate_link "$site" || return 1
+
+    local local_path="$SITES_DIR/$site.localhost/public"
+    if [ ! -f "$local_path/wp-config.php" ]; then
+        plak_ui_error "Sandbox push requires the local WordPress site '$site'."
+        return 1
+    fi
+    plak_multisite_require_single "$local_path" 'Push' || return 1
+
+    local target_url
+    target_url=$(plak_sandbox_link_value "$site" "sandbox.url")
+    [ -n "$target_url" ] || { plak_ui_error "Sandbox link has no site URL."; return 1; }
+
+    if [ "$yes" -eq 0 ]; then
+        if [ -t 0 ] && plak_command_exists gum; then
+            if ! gum confirm "Push '$site' to sandbox $target_url? Its sandbox files and database will be replaced."; then
+                echo "🚫 Push cancelled."
+                return 0
+            fi
+        else
+            plak_ui_error "Refusing to push without --yes in non-interactive mode."
+            return 1
+        fi
+    fi
+
+    local tmp
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/plak-sandbox-push-XXXXXXXX") || return 1
+    PLAK_SANDBOX_PUSH_TMP="$tmp"
+    trap 'rm -rf "${PLAK_SANDBOX_PUSH_TMP:-}"' EXIT
+
+    local helper="$tmp/plak-go.sh"
+    if ! plak_fetch_go_runtime "$helper"; then
+        plak_ui_error "Could not obtain the Plak transfer engine."
+        return 1
+    fi
+
+    plak_ui_title "➡️  Creating local backup for ${site}.localhost..."
+    local backup_name
+    if ! backup_name=$( (cd "$local_path" && bash "$helper" backup . --quiet --format=filename) ); then
+        plak_ui_error "Could not create the local backup."
+        return 1
+    fi
+    backup_name=$(printf '%s\n' "$backup_name" | sed '/^$/d' | tail -n 1 | tr -d '\r')
+    if [[ -z "$backup_name" || ! "$backup_name" == *.zip ]]; then
+        plak_ui_error "The local backup did not return a ZIP filename."
+        return 1
+    fi
+    local backup_path="$local_path/$backup_name"
+    if [ ! -f "$backup_path" ]; then
+        plak_ui_error "The local backup was not found: $backup_path"
+        return 1
+    fi
+    mv "$backup_path" "$tmp/$backup_name" || { plak_ui_error "Could not stage the local backup."; return 1; }
+    backup_path="$tmp/$backup_name"
+
+    local size sha body key
+    size=$(wc -c < "$backup_path" | tr -d '[:space:]')
+    sha=$(plak_sandbox_sha256_file "$backup_path") || { plak_ui_error "No SHA-256 tool is available."; return 1; }
+    body=$(PLAK_SIZE="$size" PLAK_SHA="$sha" PLAK_NAME="$backup_name" python3 -c 'import json,os; print(json.dumps({"direction":"import","size_bytes":int(os.environ["PLAK_SIZE"]),"sha256":os.environ["PLAK_SHA"],"filename":os.environ["PLAK_NAME"]}, sort_keys=True))')
+    key="sandbox-import-$(date +%s)-$$"
+
+    plak_ui_title "➡️  Creating sandbox import..."
+    if ! plak_sandbox_post "$(plak_sandbox_link_base "$site")/api/v1/public/sites/$(plak_sandbox_link_value "$site" "sandbox.uuid")/transfers" 30 "$body" "$key"; then
+        return 1
+    fi
+    local transfer_id upload_url
+    transfer_id=$(plak_connect_json_get "$PLAK_SVC_BODY" "transfer.id")
+    upload_url=$(plak_connect_json_get "$PLAK_SVC_BODY" "transfer.upload_url")
+    [ -n "$transfer_id" ] && [ -n "$upload_url" ] || { plak_ui_error "Sandbox did not return an upload URL."; return 1; }
+
+    plak_ui_title "➡️  Uploading $(du -h "$backup_path" | awk '{print $1}') to the sandbox..."
+    local http
+    if ! http=$(curl -sS --max-time "$PLAK_SANDBOX_UPLOAD_TIMEOUT" -X PUT \
+        -H 'Content-Type: application/zip' -T "$backup_path" \
+        -o "$tmp/upload.json" -w '%{http_code}' "$upload_url"); then
+        plak_ui_error "The sandbox upload failed."
+        return 1
+    fi
+    case "$http" in
+        200|202) ;;
+        *) plak_sandbox_error "$http" "$(cat "$tmp/upload.json" 2>/dev/null || true)"; return 1 ;;
+    esac
+
+    plak_ui_title "➡️  Waiting for sandbox import (transfer $transfer_id)..."
+    plak_sandbox_transfer_wait "$site" "$transfer_id" completed "$PLAK_SANDBOX_IMPORT_TIMEOUT" || return 1
+    plak_ui_success "Sandbox import completed."
+    echo "Sandbox: $target_url"
 }
 
 plak_sandbox() {
@@ -23570,7 +23688,8 @@ plak_site_push() {
     fi
 
     if plak_sandbox_link_active "$site_name"; then
-        log_error "Site '$site_name' is linked to a sandbox. Push to a sandbox is phase 2; attach a production remote with 'plak remote attach <remote> $site_name' or remove the sandbox link with 'plak sandbox unlink $site_name'."
+        plak_sandbox_push "$site_name" "$yes" "$dry_run"
+        return $?
     fi
 
     local local_path="$SITES_DIR/$site_name.localhost/public"

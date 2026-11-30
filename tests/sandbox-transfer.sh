@@ -32,7 +32,7 @@ cat > "$tmpdir/stub.py" <<'PY'
 import http.server, io, json, os, sys, zipfile
 
 PORT = int(sys.argv[1])
-state = {"expired": False, "posts": 0, "polls": 0}
+state = {"expired": False, "posts": 0, "polls": 0, "import_posts": 0, "import_polls": 0, "import_uploads": 0, "uploaded_bytes": 0, "uploaded_sha": ""}
 
 buf = io.BytesIO()
 with zipfile.ZipFile(buf, "w") as z:
@@ -105,15 +105,43 @@ class H(http.server.BaseHTTPRequestHandler):
                     "size_bytes": len(ZIP),
                 }})
             return
+        if path == "/api/v1/public/sites/" + "a" + "b" * 31 + "/transfers/trf_import":
+            state["import_polls"] += 1
+            status = "validating" if state["import_polls"] < 2 else "completed"
+            self._json(200, {"success": True, "transfer": {"id": "trf_import", "direction": "import", "status": status}})
+            return
         self._json(404, {"success": False, "code": "not_found", "error": "Not found."})
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
         if path == "/api/v1/public/sites/" + "a" + "b" * 31 + "/transfers":
             length = int(self.headers.get("Content-Length", "0") or "0")
-            self.rfile.read(length)
+            raw = self.rfile.read(length) or b"{}"
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = {}
+            if body.get("direction") == "import":
+                state["import_posts"] += 1
+                self._json(202, {"success": True, "transfer": {
+                    "id": "trf_import", "direction": "import", "status": "awaiting_upload",
+                    "upload_url": "http://127.0.0.1:%d/upload/trf_import" % PORT,
+                }})
+                return
             state["posts"] += 1
             self._json(202, {"success": True, "transfer": {"id": "trf_test", "direction": "export", "status": "queued"}})
+            return
+        self._json(404, {"success": False, "code": "not_found", "error": "Not found."})
+
+    def do_PUT(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/upload/trf_import":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            state["import_uploads"] += 1
+            state["uploaded_bytes"] = len(body)
+            state["uploaded_sha"] = __import__("hashlib").sha256(body).hexdigest()
+            self._json(202, {"success": True, "transfer": {"id": "trf_import", "direction": "import", "status": "queued"}})
             return
         self._json(404, {"success": False, "code": "not_found", "error": "Not found."})
 
@@ -183,6 +211,18 @@ export HELPER_LOG="$tmpdir/helper.log"
 cat > "$tmpdir/helper-stub.sh" <<'HELPER'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$HELPER_LOG"
+if [ "${1:-}" = "backup" ]; then
+    name="backup-$$.zip"
+    python3 - "$name" <<'PYZIP'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("wp-config.php", "<?php\n")
+    z.writestr("wp-content/index.php", "<?php\n")
+    z.writestr("db_export.sql", "CREATE TABLE demo (id int);\n")
+PYZIP
+    printf '%s\n' "$name"
+    exit 0
+fi
 exit 0
 HELPER
 plak_fetch_go_runtime() { cp "$tmpdir/helper-stub.sh" "$1"; }
@@ -214,9 +254,14 @@ grep -q -- 'migrate --url=.*--source-home=https://demo.sandbox.test --source-sit
 stats=$(curl -s "http://127.0.0.1:$port/__stats")
 printf '%s' "$stats" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["posts"] == 1 and d["polls"] >= 2, d' || fail "API calls"
 
-# --- push guard: never falls through to SSH ---
-if ( plak_site_push myshop --yes ) >"$tmpdir/push.out" 2>&1; then fail "sandbox push succeeded"; fi
-grep -q 'phase 2' "$tmpdir/push.out" || { cat "$tmpdir/push.out"; fail "push guard"; }
+# --- push: local backup, POST import, upload, completed ---
+( plak_site_push myshop --yes ) >"$tmpdir/push.out" 2>&1 || { cat "$tmpdir/push.out"; fail "push"; }
+grep -q 'Sandbox import completed' "$tmpdir/push.out" || { cat "$tmpdir/push.out"; fail "push output"; }
+grep -q -- 'backup . --quiet --format=filename' "$HELPER_LOG" || { cat "$HELPER_LOG"; fail "backup call"; }
+stats=$(curl -s "http://127.0.0.1:$port/__stats")
+printf '%s' "$stats" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["import_posts"] == 1 and d["import_uploads"] == 1 and d["import_polls"] >= 2, d' || fail "import API calls"
+printf '%s' "$stats" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["uploaded_bytes"] > 0 and len(d["uploaded_sha"]) == 64, d' || fail "upload body"
+if find "$HOME/Plak/Sites/myshop.localhost/public" -maxdepth 1 -name 'backup-*.zip' | grep -q .; then fail "local backup left in site"; fi
 
 # --- dormant link: production remote wins, sandbox link is kept ---
 remote=$(plak_sandbox_link_remote myshop)
@@ -232,6 +277,11 @@ if ( plak_site_pull myshop --yes ) >"$tmpdir/expired.out" 2>&1; then fail "expir
 grep -qi 'not found\|not active\|no longer' "$tmpdir/expired.out" || { cat "$tmpdir/expired.out"; fail "expired message"; }
 after=$(curl -s "http://127.0.0.1:$port/__stats" | python3 -c 'import json,sys; print(json.load(sys.stdin)["posts"])')
 [ "$before" = "$after" ] || fail "expired pull created a transfer"
+before_import=$(curl -s "http://127.0.0.1:$port/__stats" | python3 -c 'import json,sys; print(json.load(sys.stdin)["import_posts"])')
+if ( plak_site_push myshop --yes ) >"$tmpdir/expired-push.out" 2>&1; then fail "expired push succeeded"; fi
+grep -qi 'not found\|not active\|no longer' "$tmpdir/expired-push.out" || { cat "$tmpdir/expired-push.out"; fail "expired push message"; }
+after_import=$(curl -s "http://127.0.0.1:$port/__stats" | python3 -c 'import json,sys; print(json.load(sys.stdin)["import_posts"])')
+[ "$before_import" = "$after_import" ] || fail "expired push created an import"
 
 # --- unlink removes the active target ---
 ./plak.sh sandbox unlink myshop --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["unlinked"]' || fail "unlink"

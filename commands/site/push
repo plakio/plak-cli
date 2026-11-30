@@ -158,7 +158,8 @@ plak_site_push() {
     fi
 
     if plak_sandbox_link_active "$site_name"; then
-        log_error "Site '$site_name' is linked to a sandbox. Push to a sandbox is phase 2; attach a production remote with 'plak remote attach <remote> $site_name' or remove the sandbox link with 'plak sandbox unlink $site_name'."
+        plak_sandbox_push "$site_name" "$yes" "$dry_run"
+        return $?
     fi
 
     local local_path="$SITES_DIR/$site_name.localhost/public"

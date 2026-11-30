@@ -43,6 +43,7 @@ plak sandbox import https://sandbox.plak.io/s/<uuid>
 plak sandbox import https://sandbox.plak.io/s/<uuid> --sync
 plak sandbox sync [--dry-run]
 plak sandbox link demo mysite
+plak push mysite
 plak pull mysite
 plak sandbox unlink mysite
 plak sandbox links
@@ -112,7 +113,9 @@ remote is never removed. `plak sandbox links` lists active and dormant links.
 
 A local site has one active target at a time. `plak remote attach production
 mysite` keeps the sandbox link dormant; `plak sandbox link` re-activates it.
-Push to a sandbox is reserved for phase 2 and stops with a clear message.
+`plak push mysite` uploads the local backup over HTTPS and restores it in the
+sandbox; `plak pull mysite` does the reverse. Both keep the destructive
+confirmation and accept `--yes` for automation.
 
 ### Import and sync
 

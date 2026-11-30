@@ -246,8 +246,8 @@ through `sandbox.plak.io`. A 24h sandbox needs no account; when connected, the
 sandbox is linked to the panel and can use extended durations and `sync` (no
 delete; see [`docs/lookup.md`](docs/lookup.md) and
 [`docs/sandbox.md`](docs/sandbox.md)). A local WordPress site can link to a
-sandbox with `plak sandbox link` and restore its export over HTTPS with
-`plak pull <site>`; pushing to a sandbox is phase 2.
+sandbox with `plak sandbox link` and move content over HTTPS with
+`plak pull <site>` / `plak push <site>`.
 
 The local site dashboard is served at `https://plak.localhost` after install.
 Each site has a linkable detail view at `https://plak.localhost/#/site/<name>`
