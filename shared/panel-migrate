@@ -17,18 +17,26 @@ plak_panel_revalidate_link() {
     link_file=$(plak_panel_link_file "$local_site")
     [ -f "$link_file" ] || return 0
 
+    local link panel account site_id site_domain link_remote current_remote sandbox_remote
+    link=$(cat "$link_file")
+    link_remote=$(plak_connect_json_get "$link" "remote")
+    current_remote=$(cat "$SITES_DIR/$local_site.localhost/.remote" 2>/dev/null || true)
+    # A sandbox is a different active target; keep the panel link dormant
+    # instead of treating the switch as a stale panel binding.
+    sandbox_remote=$(plak_sandbox_link_remote "$local_site" 2>/dev/null || true)
+    if [ -n "$sandbox_remote" ] && [ "$sandbox_remote" = "$current_remote" ]; then
+        return 0
+    fi
+
     if ! plak_connect_load >/dev/null 2>&1; then
         plak_ui_error "Site '$local_site' is panel-linked, but this machine is not connected. Run 'plak connect' (link kept, nothing ran)."
         return 1
     fi
 
-    local link panel account site_id site_domain link_remote
-    link=$(cat "$link_file")
     panel=$(plak_connect_json_get "$link" "panel_url")
     account=$(plak_connect_json_get "$link" "account")
     site_id=$(plak_connect_json_get "$link" "site.id")
     site_domain=$(plak_connect_json_get "$link" "site.domain")
-    link_remote=$(plak_connect_json_get "$link" "remote")
 
     if [ "$panel" != "$PLAK_SAVED_PANEL" ]; then
         plak_ui_error "Site '$local_site' is linked to $panel, but you are connected to $PLAK_SAVED_PANEL. Run 'plak connect --panel <url>' for that panel (nothing ran; the other origin was never sent this credential)."
@@ -41,8 +49,6 @@ plak_panel_revalidate_link() {
         return 1
     fi
 
-    local current_remote
-    current_remote=$(cat "$SITES_DIR/$local_site.localhost/.remote" 2>/dev/null || true)
     if [ -n "$link_remote" ] && [ -n "$current_remote" ] && [ "$current_remote" != "$link_remote" ]; then
         plak_ui_error "Site '$local_site' is panel-linked via remote '$link_remote', but attached to '$current_remote'. Re-link ('plak panel link') instead of pushing blindly (nothing ran)."
         return 1

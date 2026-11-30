@@ -118,6 +118,7 @@ bash ./tests/panel-write.sh
 bash ./tests/panel-wp.sh
 bash ./tests/lookup.sh
 bash ./tests/sandbox.sh
+bash ./tests/sandbox-transfer.sh
 bash ./tests/panel-server.sh
 bash ./tests/panel-infra.sh
 bash ./tests/import.sh

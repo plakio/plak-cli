@@ -138,6 +138,16 @@ plak_site_pull() {
         plak_multisite_require_single "$SITES_DIR/$site_name.localhost/public" 'Pull' || return 1
     fi
 
+    # A sandbox is an HTTP target, not an SSH remote. Resolve it before the
+    # SSH setup so no ssh process, control socket or host-key flag is created.
+    if [ -n "$site_name" ] && plak_sandbox_link_active "$site_name"; then
+        plak_sandbox_pull "$site_name" "$yes" "$proxy_uploads" "$dry_run"
+        return $?
+    fi
+    if [ -z "$site_name" ] && plak_sandbox_any_active_links; then
+        plak_ui_warn "Sandbox-linked sites require an explicit site: 'plak pull <site>'."
+    fi
+
     # Define quiet SSH options to prevent host key warnings. ControlMaster
     # shares a single authenticated connection across every ssh call below
     # so the user enters their password (or unlocks their key) once — the
@@ -204,6 +214,9 @@ plak_site_pull() {
         local bound_sites=()
         for site_dir in "$SITES_DIR"/*.localhost; do
             [ -d "$site_dir" ] || continue
+            if plak_sandbox_link_active "$(basename "$site_dir" .localhost)"; then
+                continue
+            fi
             if [ -f "$site_dir/.remote" ]; then
                 bound_sites+=("$(basename "$site_dir" .localhost)")
             fi

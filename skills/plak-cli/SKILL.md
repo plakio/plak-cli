@@ -414,6 +414,10 @@ plak sandbox show <subdomain|uuid> [--secrets] [--refresh] [--json]
 plak sandbox open <subdomain|uuid> [--info]
 plak sandbox import https://sandbox.plak.io/s/<uuid> [--sync]
 plak sandbox sync [--dry-run] [--json]
+plak sandbox link <sandbox> <local-site> [--json]
+plak sandbox unlink <local-site> [--json]
+plak sandbox links [--json]
+plak pull <local-site>        # when the active target is a sandbox
 ```
 `PLAK_SANDBOX_URL` overrides the Sandbox base. Without a connection (or with
 `--offline`), creation is the public 24h flow. Connected creation uses
@@ -428,7 +432,11 @@ panel). `sync` uploads unsynced local/imported records and is idempotent;
 metadata (never passwords) in `~/.plak/sandbox-sites.json` (schema v2, 600).
 It does not delete sites; they expire and the admin cleans them up. `create`
 retries a timeout once with the same idempotency key and keeps a pending key
-for a later retry.
+for a later retry. `sandbox link` makes a sandbox the active target of a local
+WordPress site (`.sandbox-link`, mode 600) and `plak pull <site>` downloads and
+restores its export over HTTPS without SSH. `sandbox unlink` removes only the
+sandbox binding/remote; `sandbox links` shows active and dormant links. Push to
+a sandbox is phase 2 and stops with a clear message.
 
 **Release 0.4.94 changes**: `buy-server` accepts `--os`, `--database` and
 `--php` (defaults `ubuntu-24-04-lts`, `mysql`, `8.4`; OS 22/24/26, databases

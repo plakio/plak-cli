@@ -18,6 +18,9 @@ Usage:
   plak sandbox open <subdomain|uuid> [--info]
   plak sandbox import <public-url> [--sync] [--json]
   plak sandbox sync [--dry-run] [--json]
+  plak sandbox link <sandbox> <local-site> [--json]
+  plak sandbox unlink <local-site> [--json]
+  plak sandbox links [--json]
 
 Create disposable WordPress sandboxes without an account.
 
@@ -30,6 +33,9 @@ Create disposable WordPress sandboxes without an account.
   open          Open the site URL; --info opens the /s/<uuid> page.
   import        Add an existing /s/<uuid> link to this machine's list.
   sync          Link offline/imported sandboxes to the connected panel.
+  link          Bind a local WordPress site to a sandbox as its active target.
+  unlink        Remove the local sandbox link (keeps other SSH remotes).
+  links         List local sites linked to sandboxes.
 
 When connected with `plak connect`, create uses the panel API: the sandbox is
 visible in the panel and --duration can be 24h, 3d, 7d, 14d or 30d (whatever
@@ -40,6 +46,11 @@ The public page /s/<uuid> shows credentials because the UUID is the access
 link: anyone with it can administer the sandbox. Share the site URL instead
 when someone only needs to view the site. The CLI never stores passwords and
 never deletes sites; they expire automatically and the admin cleans them up.
+
+`plak sandbox link` makes the sandbox the active target of a local WordPress
+site. `plak pull <local-site>` downloads the sandbox over HTTPS and restores it
+locally. Push to a sandbox is reserved for phase 2; switch back to a production
+remote with 'plak remote attach' before pushing.
 
 Panel writes need the sandboxes:read/write scopes. Current pairing grants them
 by default; if a manual key was created without them, create a key with those
@@ -2016,12 +2027,264 @@ else:
     return "$rc"
 }
 
+# --- link / unlink / links --------------------------------------------------
+
+plak_sandbox_link() {
+    local selector="" local_site="" json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=1; shift 1 ;;
+            -*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                if [ -z "$selector" ]; then selector="$1"; elif [ -z "$local_site" ]; then local_site="$1"; else plak_ui_error "Unexpected argument: $1"; return 1; fi
+                shift 1
+                ;;
+        esac
+    done
+    [ -n "$selector" ] && [ -n "$local_site" ] || { plak_ui_error "Usage: plak sandbox link <sandbox> <local-site> [--json]"; return 1; }
+
+    local site_dir="$SITES_DIR/$local_site.localhost" dest_path="$SITES_DIR/$local_site.localhost/public"
+    [ -d "$site_dir" ] || { plak_ui_error "Local site '$local_site' does not exist. Create it first with 'plak add $local_site'."; return 1; }
+    if [ ! -f "$dest_path/wp-config.php" ]; then
+        plak_ui_error "Sandbox targets are WordPress only; '$local_site' is not a WordPress site."
+        return 1
+    fi
+    plak_multisite_require_single "$dest_path" 'Sandbox link' || return 1
+
+    if ! plak_sandbox_resolve "$selector"; then
+        [ "${SANDBOX_RESOLVE_ERROR:-0}" -eq 0 ] || return 1
+        plak_ui_error "No sandbox '$selector'. Create one with 'plak sandbox create' or import its /s/<uuid> URL."
+        return 1
+    fi
+
+    local rec uuid subdomain domain url expires status base
+    rec="$SANDBOX_RESOLVED_REC"
+    uuid=$(plak_connect_json_get "$rec" "uuid")
+    subdomain=$(plak_connect_json_get "$rec" "subdomain")
+    domain=$(plak_connect_json_get "$rec" "domain")
+    url=$(plak_connect_json_get "$rec" "url")
+    expires=$(plak_connect_json_get "$rec" "expires_at")
+    status=$(plak_connect_json_get "$rec" "status")
+    base=$(plak_connect_json_get "$rec" "sandbox_url" 2>/dev/null || true)
+    [ -n "$base" ] || base=$(plak_sandbox_base)
+    base="${base%/}"
+    [ -n "$uuid" ] || { plak_ui_error "The sandbox record has no UUID."; return 1; }
+
+    # Revalidate against the public capability endpoint before writing anything.
+    if ! plak_sandbox_get "$base/api/v1/public/sites/$uuid"; then
+        return 1
+    fi
+    local live
+    live="$PLAK_SVC_BODY"
+    status=$(plak_connect_json_get "$live" "site.status")
+    [ -n "$status" ] || status="active"
+    [ "$status" = "active" ] || { plak_ui_error "Sandbox is '$status', not active. Link not written."; return 1; }
+    domain=$(plak_connect_json_get "$live" "site.domain")
+    url=$(plak_connect_json_get "$live" "site.url")
+    expires=$(plak_connect_json_get "$live" "site.expires_at")
+    subdomain=$(plak_connect_json_get "$live" "site.subdomain")
+    [ -n "$subdomain" ] || subdomain="${domain%%.*}"
+    [ -n "$domain" ] && [ -n "$url" ] || { plak_ui_error "Sandbox returned an incomplete destination."; return 1; }
+
+    local remote="sandbox-$subdomain" current
+    current=$(cat "$site_dir/.remote" 2>/dev/null || true)
+    if [ -n "$current" ] && [ "$current" != "$remote" ]; then
+        if [ "$json" -eq 1 ]; then
+            echo "Active target changed from '$current' to '$remote' (the previous SSH remote is kept)." >&2
+        else
+            plak_ui_warn "Active target changed from '$current' to '$remote' (the previous SSH remote is kept)."
+        fi
+    fi
+
+    plak_sandbox_link_write "$local_site" "$uuid" "$subdomain" "$domain" "$url" "$expires" "$status" "$base" "$remote" || {
+        plak_ui_error "Could not write the sandbox link."
+        return 1
+    }
+    printf '%s\n' "$remote" > "$site_dir/.remote" || { plak_ui_error "Could not write the active remote."; return 1; }
+
+    if [ "$json" -eq 1 ]; then
+        PLAK_SITE="$local_site" PLAK_REMOTE="$remote" PLAK_DOMAIN="$domain" PLAK_URL="$url" PLAK_EXPIRES="$expires" python3 -c '
+import json, os
+print(json.dumps({"linked": True, "site": os.environ["PLAK_SITE"], "remote": os.environ["PLAK_REMOTE"], "sandbox": {"domain": os.environ["PLAK_DOMAIN"], "url": os.environ["PLAK_URL"], "expires_at": os.environ.get("PLAK_EXPIRES") or None}}, sort_keys=True))
+'
+    else
+        plak_ui_success "Linked local site '$local_site' to sandbox $domain (target: $remote)."
+        echo "Run 'plak pull $local_site' to bring the sandbox into the local site."
+    fi
+}
+
+plak_sandbox_unlink() {
+    local local_site="" json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=1; shift 1 ;;
+            -*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *) local_site="$1"; shift 1 ;;
+        esac
+    done
+    [ -n "$local_site" ] || { plak_ui_error "Usage: plak sandbox unlink <local-site> [--json]"; return 1; }
+    local file remote current removed=0
+    file=$(plak_sandbox_link_file "$local_site")
+    if [ ! -f "$file" ]; then
+        if [ "$json" -eq 1 ]; then printf '{"unlinked": false}\n'; else plak_ui_warn "No sandbox link for '$local_site'."; fi
+        return 0
+    fi
+    remote=$(plak_sandbox_link_remote "$local_site" 2>/dev/null || true)
+    current=$(cat "$SITES_DIR/$local_site.localhost/.remote" 2>/dev/null || true)
+    rm -f "$file"
+    if [ -n "$remote" ] && [ "$current" = "$remote" ]; then
+        rm -f "$SITES_DIR/$local_site.localhost/.remote"
+        removed=1
+    fi
+    if [ "$json" -eq 1 ]; then
+        PLAK_SITE="$local_site" PLAK_REMOVED="$removed" python3 -c 'import json,os; print(json.dumps({"unlinked": True, "site": os.environ["PLAK_SITE"], "active_remote_removed": os.environ["PLAK_REMOVED"] == "1"}, sort_keys=True))'
+    else
+        plak_ui_success "Removed the sandbox link for '$local_site'."
+    fi
+}
+
+plak_sandbox_links() {
+    local json=0
+    [ "${1:-}" = "--json" ] && json=1
+    local found=0 site_dir site file domain expires active line records
+    records=$(mktemp) || return 1
+    for site_dir in "$SITES_DIR"/*.localhost; do
+        [ -f "$site_dir/.sandbox-link" ] || continue
+        site=$(basename "$site_dir" .localhost)
+        file="$site_dir/.sandbox-link"
+        domain=$(plak_connect_json_get "$(cat "$file")" "sandbox.domain")
+        expires=$(plak_connect_json_get "$(cat "$file")" "sandbox.expires_at")
+        active=0
+        plak_sandbox_link_active "$site" && active=1
+        found=1
+        PLAK_SITE="$site" PLAK_DOMAIN="$domain" PLAK_EXPIRES="$expires" PLAK_ACTIVE="$active" python3 -c 'import json,os; print(json.dumps({"site": os.environ["PLAK_SITE"], "sandbox": os.environ.get("PLAK_DOMAIN") or None, "expires_at": os.environ.get("PLAK_EXPIRES") or None, "active": os.environ["PLAK_ACTIVE"] == "1"}, sort_keys=True))' >> "$records"
+    done
+    if [ "$json" -eq 1 ]; then
+        PLAK_RECORDS="$records" python3 -c 'import json,os; items=[json.loads(line) for line in open(os.environ["PLAK_RECORDS"], encoding="utf-8") if line.strip()]; print(json.dumps({"links": items}, sort_keys=True))'
+    elif [ "$found" -eq 0 ]; then
+        echo "No sandbox links."
+    else
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            PLAK_LINE="$line" python3 -c 'import json,os; d=json.loads(os.environ["PLAK_LINE"]); print("%s -> %s (%s, expires %s)" % (d["site"], d.get("sandbox") or "?", "active" if d["active"] else "dormant", d.get("expires_at") or "?"))'
+        done < "$records"
+    fi
+    rm -f "$records"
+}
+
+# Pull a sandbox export into an existing local WordPress site. The caller is
+# plak_site_pull after argument parsing; the local restore engine is the same
+# one used by SSH pulls.
+plak_sandbox_pull() {
+    local site="$1" yes="${2:-0}" proxy_uploads="${3:-false}" dry_run="${4:-0}"
+    if [ "$proxy_uploads" = "true" ]; then
+        plak_ui_error "--proxy-uploads only applies to SSH WordPress pulls, not sandboxes."
+        return 1
+    fi
+    if [ "$dry_run" -eq 1 ]; then
+        plak_ui_error "--dry-run is only available for static SSH pulls."
+        return 1
+    fi
+    if ! plak_sandbox_link_active "$site"; then
+        plak_ui_error "Site '$site' is not linked to a sandbox."
+        return 1
+    fi
+    plak_sandbox_revalidate_link "$site" || return 1
+
+    local dest_path="$SITES_DIR/$site.localhost/public"
+    [ -f "$dest_path/wp-config.php" ] || { plak_ui_error "Sandbox pull requires the local WordPress site '$site'."; return 1; }
+    plak_multisite_require_single "$dest_path" 'Pull' || return 1
+
+    if [ "$yes" -eq 0 ]; then
+        if [ -t 0 ] && plak_command_exists gum; then
+            if ! gum confirm "Pull the sandbox into '$site'? Its local files and database will be replaced."; then
+                echo "🚫 Pull cancelled."
+                return 0
+            fi
+        else
+            plak_ui_error "Refusing to pull without --yes in non-interactive mode."
+            return 1
+        fi
+    fi
+
+    local source_url destination_home destination_siteurl local_url wp_cmd
+    source_url=$(plak_sandbox_link_value "$site" "sandbox.url")
+    [ -n "$source_url" ] || { plak_ui_error "Sandbox link has no site URL."; return 1; }
+    local_url=$(url_for "$site.localhost")
+    wp_cmd=$(get_wp_cmd)
+    destination_home=$( (cd "$dest_path" && $wp_cmd option get home --skip-plugins --skip-themes 2>/dev/null) || true)
+    destination_siteurl=$( (cd "$dest_path" && $wp_cmd option get siteurl --skip-plugins --skip-themes 2>/dev/null) || true)
+    [[ "$destination_home" == http* ]] || destination_home="$local_url"
+    [[ "$destination_siteurl" == http* ]] || destination_siteurl="$local_url"
+
+    local tmp
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/plak-sandbox-pull-XXXXXXXX") || return 1
+    PLAK_SANDBOX_PULL_TMP="$tmp"
+    trap 'rm -rf "${PLAK_SANDBOX_PULL_TMP:-}"' EXIT
+
+    local helper="$tmp/plak-go.sh"
+    if ! plak_fetch_go_runtime "$helper"; then
+        plak_ui_error "Could not obtain the Plak transfer engine."
+        return 1
+    fi
+
+    echo ""
+    plak_ui_title "➡️  Requesting sandbox export..."
+    local transfer_id
+    transfer_id=$(plak_sandbox_transfer_create_export "$site") || return 1
+    plak_ui_title "➡️  Waiting for sandbox export (transfer $transfer_id)..."
+    plak_sandbox_transfer_wait "$site" "$transfer_id" || return 1
+
+    local backup="$tmp/backup.zip"
+    plak_ui_title "➡️  Downloading sandbox backup..."
+    plak_sandbox_transfer_download "$PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL" "$backup" "$PLAK_SANDBOX_TRANSFER_SHA256" "$PLAK_SANDBOX_TRANSFER_SIZE" || return 1
+
+    local sql_entry
+    if ! unzip -tq "$backup" >/dev/null 2>&1; then
+        plak_ui_error "The downloaded sandbox backup is not a valid ZIP archive. The local site was not changed."
+        return 1
+    fi
+    sql_entry=$(unzip -Z1 "$backup" | awk 'tolower($0) ~ /\.sql$/ { print; exit }' || true)
+    if [ -z "$sql_entry" ]; then
+        plak_ui_error "The downloaded sandbox backup does not contain a SQL export. The local site was not changed."
+        return 1
+    fi
+    if ! unzip -p "$backup" "$sql_entry" > "$tmp/database.sql" || [ ! -s "$tmp/database.sql" ]; then
+        plak_ui_error "The SQL export in the sandbox backup is empty or unreadable. The local site was not changed."
+        return 1
+    fi
+    if ! grep -Eiq '^[[:space:]]*(CREATE TABLE|INSERT INTO|DROP TABLE)' "$tmp/database.sql"; then
+        plak_ui_error "The SQL export in the sandbox backup does not contain importable table statements. The local site was not changed."
+        return 1
+    fi
+
+    plak_ui_title "➡️  Restoring sandbox backup into ${site}.localhost..."
+    if ! (cd "$dest_path" && bash "$helper" migrate \
+        --url="$backup" \
+        --update-urls \
+        --source-home="$source_url" \
+        --source-siteurl="$source_url" \
+        --destination-home="$destination_home" \
+        --destination-siteurl="$destination_siteurl"); then
+        plak_ui_error "The migration script failed to execute correctly."
+        return 1
+    fi
+    plak_ui_success "Restore complete."
+
+    plak_ui_title "➡️  Configuring local site..."
+    inject_mu_plugin "$dest_path"
+    regenerate_caddyfile
+
+    plak_ui_success "Sandbox pulled into ${site}.localhost."
+    echo "URL: $local_url"
+}
+
 plak_sandbox() {
     plak_sandbox_require_deps || return 1
     local action="${1:-help}"
     case "$action" in
         help|--help|-h) plak_sandbox_help; return 0 ;;
-        create|list|show|open|import|sync)
+        create|list|show|open|import|sync|link|unlink|links)
             shift
             "plak_sandbox_$action" "$@"
             ;;

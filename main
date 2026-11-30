@@ -83,7 +83,7 @@ Commands:
   disconnect  Forget the local panel credential
   panel       List your own panel sites and servers (read-only)
   lookup      WHOIS, DNS, email security, zones and audits
-  sandbox     Create, inspect and sync disposable sandbox sites
+  sandbox     Create, inspect, link and sync disposable sandbox sites
   add         Create a WordPress or static local site
   edit        Open the local HTML editor for a static site
   import      Create a local site from a backup ZIP or TAR

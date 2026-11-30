@@ -1,0 +1,327 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034
+# Sandbox link and HTTP transfer helpers for local sites (CLI-59).
+#
+# A sandbox is a disposable remote target, not a local site. The local site's
+# .remote file stays the single active target pointer: a .sandbox-link is only
+# active while .remote contains its alias. This mirrors the .panel-link model
+# and lets a site switch between production (SSH) and a sandbox (HTTP) without
+# changing the local site.
+#
+# The links never store WordPress/database passwords. The sandbox UUID is a
+# capability secret, so the link file is mode 600.
+
+PLAK_SANDBOX_TRANSFER_TIMEOUT="${PLAK_SANDBOX_TRANSFER_TIMEOUT:-600}"
+PLAK_SANDBOX_TRANSFER_POLL="${PLAK_SANDBOX_TRANSFER_POLL:-3}"
+PLAK_SANDBOX_TRANSFER_MIN_REMAINING="${PLAK_SANDBOX_TRANSFER_MIN_REMAINING:-15}"
+
+plak_sandbox_link_file() {
+    local site="$1"
+    printf '%s\n' "$SITES_DIR/$site.localhost/.sandbox-link"
+}
+
+plak_sandbox_link_remote() {
+    local file
+    file=$(plak_sandbox_link_file "$1")
+    [ -f "$file" ] || return 1
+    PLAK_LINK_FILE="$file" python3 -c '
+import json, os
+try:
+    doc = json.load(open(os.environ["PLAK_LINK_FILE"], encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+value = doc.get("remote") if isinstance(doc, dict) else None
+print(value if isinstance(value, str) else "")
+' 2>/dev/null
+}
+
+plak_sandbox_link_value() {
+    local site="$1" path="$2" file
+    file=$(plak_sandbox_link_file "$site")
+    [ -f "$file" ] || return 1
+    plak_connect_json_get "$(cat "$file" 2>/dev/null)" "$path"
+}
+
+plak_sandbox_link_active() {
+    local site="$1" file remote current
+    file=$(plak_sandbox_link_file "$site")
+    [ -f "$file" ] || return 1
+    remote=$(plak_sandbox_link_remote "$site" 2>/dev/null || true)
+    [ -n "$remote" ] || return 1
+    current=$(cat "$SITES_DIR/$site.localhost/.remote" 2>/dev/null || true)
+    [ "$current" = "$remote" ]
+}
+
+plak_sandbox_any_active_links() {
+    local site_dir site
+    for site_dir in "$SITES_DIR"/*.localhost; do
+        [ -f "$site_dir/.sandbox-link" ] || continue
+        site=$(basename "$site_dir" .localhost)
+        plak_sandbox_link_active "$site" && return 0
+    done
+    return 1
+}
+
+# Write the link atomically. Inputs are the live public-site values, not the
+# local cache, so the binding records the destination that was verified.
+plak_sandbox_link_write() {
+    local site="$1" uuid="$2" subdomain="$3" domain="$4" url="$5" expires="$6" status="$7" base="$8" remote="$9"
+    local file
+    file=$(plak_sandbox_link_file "$site")
+    mkdir -p "$(dirname "$file")" || return 1
+
+    PLAK_LINK_FILE="$file" \
+    PLAK_LINK_UUID="$uuid" \
+    PLAK_LINK_SUBDOMAIN="$subdomain" \
+    PLAK_LINK_DOMAIN="$domain" \
+    PLAK_LINK_URL="$url" \
+    PLAK_LINK_EXPIRES="$expires" \
+    PLAK_LINK_STATUS="$status" \
+    PLAK_LINK_BASE="$base" \
+    PLAK_LINK_REMOTE="$remote" \
+    python3 -c '
+import datetime, json, os, tempfile
+
+path = os.environ["PLAK_LINK_FILE"]
+doc = {
+    "version": 1,
+    "sandbox": {
+        "uuid": os.environ.get("PLAK_LINK_UUID") or None,
+        "subdomain": os.environ.get("PLAK_LINK_SUBDOMAIN") or None,
+        "domain": os.environ.get("PLAK_LINK_DOMAIN") or None,
+        "url": os.environ.get("PLAK_LINK_URL") or None,
+        "expires_at": os.environ.get("PLAK_LINK_EXPIRES") or None,
+        "status": os.environ.get("PLAK_LINK_STATUS") or None,
+    },
+    "sandbox_url": os.environ.get("PLAK_LINK_BASE") or None,
+    "remote": os.environ.get("PLAK_LINK_REMOTE") or None,
+    "linked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}
+directory = os.path.dirname(path) or "."
+fd, tmp = tempfile.mkstemp(prefix=".sandbox-link.", dir=directory)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+finally:
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+'
+}
+
+plak_sandbox_link_base() {
+    local site="$1" base
+    base=$(plak_sandbox_link_value "$site" "sandbox_url" 2>/dev/null || true)
+    [ -n "$base" ] || base=$(plak_sandbox_base)
+    printf '%s\n' "${base%/}"
+}
+
+# Returns 0 when the active target is the linked sandbox. A link whose remote
+# is not the current .remote is dormant: switching back to production does not
+# destroy the sandbox link, and switching back to the sandbox only needs
+# `plak sandbox link` again.
+plak_sandbox_revalidate_link() {
+    local site="$1" file remote current link uuid domain url expires base
+    file=$(plak_sandbox_link_file "$site")
+    [ -f "$file" ] || return 0
+
+    remote=$(plak_sandbox_link_remote "$site" 2>/dev/null || true)
+    current=$(cat "$SITES_DIR/$site.localhost/.remote" 2>/dev/null || true)
+    if [ -z "$remote" ] || [ "$current" != "$remote" ]; then
+        return 0
+    fi
+
+    link=$(cat "$file")
+    uuid=$(plak_connect_json_get "$link" "sandbox.uuid")
+    domain=$(plak_connect_json_get "$link" "sandbox.domain")
+    url=$(plak_connect_json_get "$link" "sandbox.url")
+    expires=$(plak_connect_json_get "$link" "sandbox.expires_at")
+    base=$(plak_connect_json_get "$link" "sandbox_url")
+    [ -n "$base" ] || base=$(plak_sandbox_base)
+
+    if [ -z "$uuid" ]; then
+        plak_ui_error "Sandbox link for '$site' is invalid. Re-link with 'plak sandbox link'."
+        return 1
+    fi
+
+    if ! plak_sandbox_get "$base/api/v1/public/sites/$uuid"; then
+        return 1
+    fi
+
+    local live_status live_domain live_url live_expires
+    live_status=$(plak_connect_json_get "$PLAK_SVC_BODY" "site.status")
+    live_domain=$(plak_connect_json_get "$PLAK_SVC_BODY" "site.domain")
+    live_url=$(plak_connect_json_get "$PLAK_SVC_BODY" "site.url")
+    live_expires=$(plak_connect_json_get "$PLAK_SVC_BODY" "site.expires_at")
+
+    if [ -n "$live_status" ] && [ "$live_status" != "active" ]; then
+        plak_ui_error "Sandbox '$live_domain' is '$live_status', not active. Nothing ran."
+        return 1
+    fi
+    if [ -n "$live_domain" ] && [ -n "$domain" ] && [ "$live_domain" != "$domain" ]; then
+        plak_ui_error "Sandbox destination changed from '$domain' to '$live_domain'. Re-link with 'plak sandbox link' (nothing ran)."
+        return 1
+    fi
+    if [ -n "$live_url" ] && [ -n "$url" ] && [ "$live_url" != "$url" ]; then
+        plak_ui_error "Sandbox URL changed from '$url' to '$live_url'. Re-link with 'plak sandbox link' (nothing ran)."
+        return 1
+    fi
+
+    local remaining
+    remaining=$(PLAK_EXPIRES="$live_expires" PLAK_MIN="$PLAK_SANDBOX_TRANSFER_MIN_REMAINING" python3 -c '
+import datetime, os
+raw = os.environ.get("PLAK_EXPIRES") or ""
+try:
+    expires = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+except Exception:
+    print("")
+    raise SystemExit(0)
+if expires.tzinfo is None:
+    expires = expires.replace(tzinfo=datetime.timezone.utc)
+now = datetime.datetime.now(datetime.timezone.utc)
+minutes = int((expires - now).total_seconds() // 60)
+print(minutes)
+' 2>/dev/null || true)
+    if [ -n "$remaining" ] && [ "$remaining" -lt "$PLAK_SANDBOX_TRANSFER_MIN_REMAINING" ] 2>/dev/null; then
+        plak_ui_error "Sandbox '$live_domain' expires in ${remaining} minute(s); too close to start a transfer. Nothing ran."
+        return 1
+    fi
+
+    printf 'Sandbox: %s (%s) — destination revalidated.\n' "${live_domain:-$domain}" "${live_expires:-$expires}"
+    return 0
+}
+
+plak_sandbox_sha256_file() {
+    local file="$1"
+    if plak_command_exists sha256sum; then
+        sha256sum "$file" | awk '{print $1}'
+        return
+    fi
+    if plak_command_exists shasum; then
+        shasum -a 256 "$file" | awk '{print $1}'
+        return
+    fi
+    return 1
+}
+
+plak_sandbox_transfer_create_export() {
+    local site="$1" base uuid key id
+    base=$(plak_sandbox_link_base "$site")
+    uuid=$(plak_sandbox_link_value "$site" "sandbox.uuid")
+    [ -n "$uuid" ] || { plak_ui_error "Sandbox link for '$site' has no UUID."; return 1; }
+    key="sandbox-export-$(date +%s)-$$"
+    if ! plak_sandbox_post "$base/api/v1/public/sites/$uuid/transfers" 30 '{"direction":"export"}' "$key"; then
+        return 1
+    fi
+    id=$(plak_connect_json_get "$PLAK_SVC_BODY" "transfer.id")
+    [ -n "$id" ] || { plak_ui_error "Sandbox did not return a transfer id."; return 1; }
+    printf '%s\n' "$id"
+}
+
+# Poll a transfer until it is ready. Sets:
+#   PLAK_SANDBOX_TRANSFER_ID / _STATUS / _DOWNLOAD_URL / _SHA256 / _SIZE
+plak_sandbox_transfer_wait() {
+    local site="$1" id="$2" base uuid deadline now body status retry
+    base=$(plak_sandbox_link_base "$site")
+    uuid=$(plak_sandbox_link_value "$site" "sandbox.uuid")
+    deadline=$(( $(date +%s) + PLAK_SANDBOX_TRANSFER_TIMEOUT ))
+    PLAK_SANDBOX_TRANSFER_ID="$id"
+    PLAK_SANDBOX_TRANSFER_STATUS=""
+    PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL=""
+    PLAK_SANDBOX_TRANSFER_SHA256=""
+    PLAK_SANDBOX_TRANSFER_SIZE=""
+
+    while :; do
+        if plak_service_http GET "$base/api/v1/public/sites/$uuid/transfers/$id" 30; then
+            case "${PLAK_SVC_STATUS:-000}" in
+                200) : ;;
+                429)
+                    retry="${PLAK_SVC_RETRY_AFTER:-5}"
+                    case "$retry" in ''|*[!0-9]*) retry=5 ;; esac
+                    sleep "$retry"
+                    now=$(date +%s)
+                    [ "$now" -lt "$deadline" ] || { plak_ui_error "Sandbox transfer did not finish within ${PLAK_SANDBOX_TRANSFER_TIMEOUT}s."; return 1; }
+                    continue
+                    ;;
+                *)
+                    plak_sandbox_error "${PLAK_SVC_STATUS:-000}" "${PLAK_SVC_BODY:-}"
+                    return 1
+                    ;;
+            esac
+            body="$PLAK_SVC_BODY"
+            status=$(plak_connect_json_get "$body" "transfer.status")
+            case "$status" in
+                ready)
+                    PLAK_SANDBOX_TRANSFER_STATUS="$status"
+                    PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL=$(plak_connect_json_get "$body" "transfer.download_url")
+                    PLAK_SANDBOX_TRANSFER_SHA256=$(plak_connect_json_get "$body" "transfer.sha256")
+                    PLAK_SANDBOX_TRANSFER_SIZE=$(plak_connect_json_get "$body" "transfer.size_bytes")
+                    [ -n "$PLAK_SANDBOX_TRANSFER_DOWNLOAD_URL" ] || { plak_ui_error "Sandbox transfer is ready but has no download URL."; return 1; }
+                    return 0
+                    ;;
+                failed|expired|cancelled)
+                    local code message
+                    code=$(plak_connect_json_get "$body" "transfer.error.code")
+                    message=$(plak_connect_json_get "$body" "transfer.error.message")
+                    plak_ui_error "Sandbox transfer ${status}${code:+ ($code)}${message:+: $message}."
+                    return 1
+                    ;;
+                queued|pending|exporting|validating|backing_up|restoring|verifying|awaiting_upload)
+                    ;;
+                *)
+                    plak_ui_error "Sandbox transfer returned an unknown status '${status:-?}'."
+                    return 1
+                    ;;
+            esac
+        else
+            case "${PLAK_SVC_STATUS:-000}" in
+                429)
+                    retry="${PLAK_SVC_RETRY_AFTER:-5}"
+                    case "$retry" in ''|*[!0-9]*) retry=5 ;; esac
+                    sleep "$retry"
+                    ;;
+                *)
+                    plak_sandbox_error "${PLAK_SVC_STATUS:-000}" "${PLAK_SVC_BODY:-}"
+                    return 1
+                    ;;
+            esac
+        fi
+
+        now=$(date +%s)
+        if [ "$now" -ge "$deadline" ]; then
+            plak_ui_error "Sandbox transfer did not finish within ${PLAK_SANDBOX_TRANSFER_TIMEOUT}s."
+            return 1
+        fi
+        sleep "$PLAK_SANDBOX_TRANSFER_POLL"
+    done
+}
+
+plak_sandbox_transfer_download() {
+    local url="$1" dest="$2" expected_sha="$3" expected_size="$4" actual_sha actual_size
+    if ! curl -fsSL --max-time "$PLAK_SANDBOX_TRANSFER_TIMEOUT" -o "$dest" "$url"; then
+        plak_ui_error "Could not download the sandbox backup."
+        return 1
+    fi
+    if [ ! -s "$dest" ]; then
+        plak_ui_error "The downloaded sandbox backup is empty."
+        return 1
+    fi
+    actual_size=$(wc -c < "$dest" | tr -d '[:space:]')
+    if [ -n "$expected_size" ] && [ "$actual_size" != "$expected_size" ]; then
+        plak_ui_error "Sandbox backup size mismatch (expected $expected_size, got $actual_size)."
+        return 1
+    fi
+    actual_sha=$(plak_sandbox_sha256_file "$dest") || {
+        plak_ui_error "No SHA-256 tool is available to verify the sandbox backup."
+        return 1
+    }
+    if [ -n "$expected_sha" ] && [ "$actual_sha" != "$expected_sha" ]; then
+        plak_ui_error "Sandbox backup checksum mismatch."
+        return 1
+    fi
+    return 0
+}

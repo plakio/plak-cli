@@ -42,6 +42,10 @@ plak sandbox open demo --info
 plak sandbox import https://sandbox.plak.io/s/<uuid>
 plak sandbox import https://sandbox.plak.io/s/<uuid> --sync
 plak sandbox sync [--dry-run]
+plak sandbox link demo mysite
+plak pull mysite
+plak sandbox unlink mysite
+plak sandbox links
 ```
 
 ### Creation
@@ -87,6 +91,28 @@ plak sandbox sync [--dry-run]
   sandboxes. They are fetched from the public API and never persisted.
 - `open` opens the site URL; `--info` opens the `/s/<uuid>` page. Both resolve
   local or panel sandboxes.
+
+### Link and pull
+
+`plak sandbox link <sandbox> <local-site>` binds a local WordPress site to a
+sandbox as its active target. It writes `.sandbox-link` (mode `600`) and points
+`.remote` at the internal alias `sandbox-<subdomain>`; no SSH host or key is
+created. The public sandbox endpoint is revalidated before the link is written.
+
+`plak pull <local-site>` detects the active sandbox link and downloads the
+export over HTTPS (`POST /transfers` + signed download), validates the ZIP and
+SQL dump, and restores locally with the same Plak engine used by SSH pulls.
+The destination confirmation is unchanged; use `--yes` for automation.
+`--proxy-uploads` and `--dry-run` are SSH/static-only and are rejected for a
+sandbox pull.
+
+`plak sandbox unlink <local-site>` removes the link and, only when `.remote`
+still points at the sandbox, removes that active target. A production SSH
+remote is never removed. `plak sandbox links` lists active and dormant links.
+
+A local site has one active target at a time. `plak remote attach production
+mysite` keeps the sandbox link dormant; `plak sandbox link` re-activates it.
+Push to a sandbox is reserved for phase 2 and stops with a clear message.
 
 ### Import and sync
 
