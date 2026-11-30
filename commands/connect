@@ -24,8 +24,9 @@ it in the panel with 1 click. No secrets to copy by hand.
   --billing     Request billing:request when pairing so this device can
                 request server purchases. The panel/holder must grant it;
                 the CLI still cannot approve or pay. Without this flag the
-                pairing keeps the default user:read + ssh:authorize scopes.
-                If the panel does not grant it, connect a manual API key.
+                pairing keeps the default user:read + ssh:authorize +
+                sandboxes:read/write scopes. If the panel does not grant
+                billing:request, connect a manual API key.
   --panel URL   Panel origin (default https://cloud.plak.io).
                 Use an explicit URL for staging/dev, e.g. http://127.0.0.1:8000.
   --dev         Shorthand for $PLAK_PANEL_DEV_URL (default http://127.0.0.1:8000).

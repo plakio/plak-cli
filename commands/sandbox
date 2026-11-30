@@ -1,32 +1,49 @@
 # plak sandbox — disposable sites on sandbox.plak.io (plakio/plak-cli#78).
 #
-# No account and no token: creation is public and rate-limited by IP. The
-# UUID is the access link; sharing it shares access. The CLI stores only
-# site metadata locally, never WordPress or database passwords.
+# No account is required for a 24h sandbox: creation is public and
+# rate-limited by IP. When this machine is connected to the panel, creation
+# goes through the personal API so the sandbox is linked to the account and
+# can use extended durations. The UUID is the access link; sharing it shares
+# access. The CLI stores only site metadata locally, never WordPress or
+# database passwords.
 
 plak_sandbox_help() {
     cat <<'HELP'
 Usage:
   plak sandbox create <subdomain> [--email EMAIL] [--plugin NAME]...
-                      [--json] [--timeout SECS] [--idempotency-key KEY]
-  plak sandbox list [--json]
-  plak sandbox show <subdomain|uuid> [--secrets] [--json]
+                      [--duration 24h|3d|7d|14d|30d] [--offline]
+                      [--json] [--timeout SECS] [--poll SECS]
+  plak sandbox list [--local] [--json]
+  plak sandbox show <subdomain|uuid> [--secrets] [--refresh] [--json]
   plak sandbox open <subdomain|uuid> [--info]
-  plak sandbox import <public-url> [--json]
+  plak sandbox import <public-url> [--sync] [--json]
+  plak sandbox sync [--dry-run] [--json]
 
 Create disposable WordPress sandboxes without an account.
 
   create        Create a site; prints URL, /s/<uuid> info page and credentials.
-  list          Sites recorded on this machine (not a global server list).
-  show          Refresh status/expiry from the public API.
+  list          Local sandboxes, merged with the panel when connected.
+  --local       Do not query the panel.
+  show          Refresh status/expiry from the public API or the panel.
+  --refresh     Force a panel refresh before showing the sandbox.
   --secrets     Also show WordPress/database credentials on show.
   open          Open the site URL; --info opens the /s/<uuid> page.
   import        Add an existing /s/<uuid> link to this machine's list.
+  sync          Link offline/imported sandboxes to the connected panel.
+
+When connected with `plak connect`, create uses the panel API: the sandbox is
+visible in the panel and --duration can be 24h, 3d, 7d, 14d or 30d (whatever
+the panel offers). Without a connection (or with --offline), creation is the
+public 24h flow and is stored locally until `plak sandbox sync`.
 
 The public page /s/<uuid> shows credentials because the UUID is the access
 link: anyone with it can administer the sandbox. Share the site URL instead
 when someone only needs to view the site. The CLI never stores passwords and
 never deletes sites; they expire automatically and the admin cleans them up.
+
+Panel writes need the sandboxes:read/write scopes. Current pairing grants them
+by default; if a manual key was created without them, create a key with those
+scopes in Perfil > API Keys or reconnect with `plak connect`.
 
 Set PLAK_SANDBOX_URL for staging/self-hosted (default https://sandbox.plak.io).
 HELP
@@ -57,16 +74,319 @@ plak_sandbox_file() {
     printf '%s\n' "${PLAK_HOME:-$HOME/.plak}/sandbox-sites.json"
 }
 
-plak_sandbox_ensure() {
-    local file dir
+# --- Local state (schema v2) ------------------------------------------------
+# v1 -> v2 is migrated atomically on first use. The file only holds metadata:
+# uuid, subdomain, domain, URLs, status, plugins, duration, expiry, origin,
+# panel ids and sync timestamps. Credentials are never written.
+
+plak_sandbox_state() {
+    local file
     file=$(plak_sandbox_file)
-    dir=$(dirname "$file")
-    mkdir -p "$dir" || return 1
-    chmod 700 "$dir" 2>/dev/null || true
-    if [ ! -f "$file" ]; then
-        printf '{"version":1,"sites":{},"pending":{}}\n' > "$file" || return 1
-    fi
-    chmod 600 "$file" 2>/dev/null || true
+    PLAK_FILE="$file" \
+    PLAK_DEFAULT_SANDBOX_URL="${PLAK_SANDBOX_URL:-https://sandbox.plak.io}" \
+    python3 - "$@" <<'PY'
+import datetime, json, os, sys, tempfile
+
+path = os.environ["PLAK_FILE"]
+default_sandbox_url = os.environ.get("PLAK_DEFAULT_SANDBOX_URL") or "https://sandbox.plak.io"
+op = sys.argv[1] if len(sys.argv) > 1 else "ensure"
+arg = sys.argv[2] if len(sys.argv) > 2 else ""
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+def iso(value=None):
+    return (value or now()).isoformat()
+
+def parse_dt(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
+
+def load():
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except FileNotFoundError:
+        doc = {}
+    if not isinstance(doc, dict):
+        print("Invalid sandbox state: expected a JSON object.", file=sys.stderr)
+        raise SystemExit(1)
+    return doc
+
+def duration_between(rec):
+    start = parse_dt(rec.get("created_at"))
+    end = parse_dt(rec.get("expires_at"))
+    if start and end:
+        hours = int(round((end - start).total_seconds() / 3600))
+        if hours > 0:
+            return hours
+    return None
+
+def normalize(doc):
+    if not isinstance(doc.get("sites"), dict):
+        doc["sites"] = {}
+    if not isinstance(doc.get("pending"), dict):
+        doc["pending"] = {}
+    if doc.get("version") != 2:
+        for rec in doc["sites"].values():
+            if not isinstance(rec, dict):
+                continue
+            rec.setdefault("origin", "cli")
+            rec.setdefault("via", "direct")
+            rec.setdefault("synced_at", None)
+            rec.setdefault("sandbox_url", default_sandbox_url)
+            if rec.get("duration_hours") is None:
+                rec["duration_hours"] = duration_between(rec)
+            if not rec.get("status"):
+                rec["status"] = "active"
+        doc["version"] = 2
+    return doc
+
+def save(doc):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=".sandbox-sites.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def is_expired(rec):
+    if rec.get("status") == "expired":
+        return True
+    expires = parse_dt(rec.get("expires_at"))
+    return bool(expires and expires < now())
+
+def status_of(rec):
+    status = rec.get("status")
+    if is_expired(rec) and status in (None, "", "active"):
+        return "expired"
+    return status or "active"
+
+def item(rec, source):
+    synced_at = rec.get("synced_at")
+    origin = rec.get("origin") or ("cli" if source == "cli" else "panel")
+    panel = None
+    if rec.get("panel_url") or rec.get("panel_id") or rec.get("panel_user_id") or synced_at:
+        panel = {
+            "url": rec.get("panel_url"),
+            "id": rec.get("panel_id"),
+            "user_id": rec.get("panel_user_id"),
+            "synced_at": synced_at,
+        }
+    pending_sync = bool(source == "cli" and origin in ("cli", "import") and not synced_at)
+    return {
+        "uuid": rec.get("uuid"),
+        "id": rec.get("panel_id"),
+        "subdomain": rec.get("subdomain"),
+        "domain": rec.get("domain"),
+        "url": rec.get("url"),
+        "public_url": rec.get("public_url"),
+        "status": status_of(rec),
+        "plugins": rec.get("plugins") or [],
+        "duration_hours": rec.get("duration_hours"),
+        "expires_at": rec.get("expires_at"),
+        "created_at": rec.get("created_at"),
+        "updated_at": rec.get("updated_at"),
+        "expired": is_expired(rec),
+        "source": source,
+        "origin": origin,
+        "via": rec.get("via"),
+        "synced_at": synced_at,
+        "pending_sync": pending_sync,
+        "panel": panel,
+        "error_code": rec.get("error_code"),
+        "error_message": rec.get("error_message"),
+    }
+
+def find_site(sites, selector):
+    rec = sites.get(selector)
+    if isinstance(rec, dict):
+        return rec
+    for value in sites.values():
+        if isinstance(value, dict) and str(value.get("subdomain") or "") == selector:
+            return value
+    return None
+
+def read_record():
+    if not arg:
+        print("Missing record file.", file=sys.stderr)
+        raise SystemExit(1)
+    try:
+        with open(arg, encoding="utf-8") as fh:
+            rec = json.load(fh)
+    except Exception as exc:
+        print("Cannot read %s: %s" % (arg, exc), file=sys.stderr)
+        raise SystemExit(1)
+    if not isinstance(rec, dict):
+        print("Invalid record: expected a JSON object.", file=sys.stderr)
+        raise SystemExit(1)
+    return rec
+
+if op == "ensure":
+    save(normalize(load()))
+elif op == "list":
+    doc = load()
+    needs_migration = doc.get("version") != 2
+    doc = normalize(doc)
+    if needs_migration:
+        save(doc)
+    items = [item(rec, "cli") for rec in doc["sites"].values() if isinstance(rec, dict)]
+    items.sort(key=lambda value: value.get("created_at") or "", reverse=True)
+    print(json.dumps(items, sort_keys=True))
+elif op == "get":
+    doc = normalize(load())
+    rec = find_site(doc["sites"], arg)
+    if isinstance(rec, dict):
+        print(json.dumps(rec, sort_keys=True))
+elif op == "store":
+    rec = read_record()
+    uuid = str(rec.get("uuid") or "").strip()
+    if not uuid:
+        print("Invalid record: missing uuid.", file=sys.stderr)
+        raise SystemExit(1)
+    doc = normalize(load())
+    sites = doc["sites"]
+    existing = sites.get(uuid) if isinstance(sites.get(uuid), dict) else {}
+    merged = dict(existing)
+    merged.update(rec)
+    merged["uuid"] = uuid
+    if not merged.get("origin"):
+        merged["origin"] = "cli"
+    if not merged.get("via"):
+        merged["via"] = "direct"
+    if not merged.get("sandbox_url"):
+        merged["sandbox_url"] = default_sandbox_url
+    if not merged.get("created_at"):
+        merged["created_at"] = iso()
+    if merged.get("duration_hours") is None:
+        merged["duration_hours"] = duration_between(merged)
+    merged["updated_at"] = iso()
+    sites[uuid] = merged
+    subdomain = merged.get("subdomain")
+    if subdomain:
+        doc["pending"].pop(str(subdomain), None)
+    save(doc)
+elif op == "pending-get":
+    doc = normalize(load())
+    rec = doc["pending"].get(arg)
+    if isinstance(rec, dict):
+        print(json.dumps(rec, sort_keys=True))
+elif op == "pending-put":
+    rec = read_record()
+    subdomain = str(rec.get("subdomain") or "").strip()
+    if not subdomain:
+        print("Invalid pending record: missing subdomain.", file=sys.stderr)
+        raise SystemExit(1)
+    doc = normalize(load())
+    rec["created_at"] = rec.get("created_at") or iso()
+    doc["pending"][subdomain] = rec
+    save(doc)
+elif op == "pending-remove":
+    doc = normalize(load())
+    if doc["pending"].pop(arg, None) is not None:
+        save(doc)
+elif op == "unsynced":
+    doc = normalize(load())
+    items = []
+    for rec in doc["sites"].values():
+        if not isinstance(rec, dict):
+            continue
+        if not rec.get("uuid"):
+            continue
+        if (rec.get("origin") or "cli") not in ("cli", "import"):
+            continue
+        if rec.get("synced_at"):
+            continue
+        items.append(rec)
+    items.sort(key=lambda value: value.get("created_at") or "")
+    for rec in items:
+        print(json.dumps(rec, sort_keys=True))
+elif op == "set-status":
+    status = sys.argv[3] if len(sys.argv) > 3 else ""
+    if not status:
+        print("Missing status.", file=sys.stderr)
+        raise SystemExit(1)
+    doc = normalize(load())
+    rec = find_site(doc["sites"], arg)
+    if isinstance(rec, dict):
+        rec["status"] = status
+        rec["updated_at"] = iso()
+        save(doc)
+elif op == "mark-expired":
+    doc = normalize(load())
+    rec = find_site(doc["sites"], arg)
+    if isinstance(rec, dict):
+        rec["status"] = "expired"
+        rec["synced_at"] = rec.get("synced_at") or iso()
+        rec["updated_at"] = iso()
+        save(doc)
+else:
+    print("Unknown sandbox state operation: %s" % op, file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
+plak_sandbox_state_store() {
+    local doc="$1" tmp rc
+    tmp=$(mktemp) || return 1
+    printf '%s\n' "$doc" > "$tmp"
+    plak_sandbox_state store "$tmp"
+    rc=$?
+    rm -f "$tmp"
+    return "$rc"
+}
+
+plak_sandbox_state_pending_put() {
+    local doc="$1" tmp rc
+    tmp=$(mktemp) || return 1
+    printf '%s\n' "$doc" > "$tmp"
+    plak_sandbox_state pending-put "$tmp"
+    rc=$?
+    rm -f "$tmp"
+    return "$rc"
+}
+
+plak_sandbox_json_list_text() {
+    PLAK_JSON_LIST="${1:-}" python3 -c '
+import json, os
+raw = os.environ.get("PLAK_JSON_LIST", "")
+try:
+    items = json.loads(raw)
+except Exception:
+    raise SystemExit(0)
+if isinstance(items, list):
+    print(", ".join(str(value) for value in items))
+'
+}
+
+plak_sandbox_hours_list_text() {
+    PLAK_JSON_LIST="${1:-}" python3 -c '
+import json, os
+raw = os.environ.get("PLAK_JSON_LIST", "")
+try:
+    items = json.loads(raw)
+except Exception:
+    raise SystemExit(0)
+if isinstance(items, list):
+    print(", ".join("%sh" % value for value in items))
+'
 }
 
 plak_sandbox_error_body() {
@@ -118,6 +438,24 @@ plak_sandbox_get() {
     esac
 }
 
+# Read-only public lookup that never prints transport errors. Used when a
+# sandbox is already active in the panel and credentials are only a bonus.
+plak_sandbox_try_public() {
+    local base="$1" uuid="$2" timeout="${3:-10}"
+    PLAK_SANDBOX_PUBLIC_BODY=""
+    plak_service_http GET "$base/api/v1/public/sites/$uuid" "$timeout" >/dev/null 2>&1 || return 1
+    [ "$PLAK_SVC_STATUS" = "200" ] || return 1
+    PLAK_SANDBOX_PUBLIC_BODY="$PLAK_SVC_BODY"
+}
+
+plak_sandbox_report_public_error() {
+    if [ "${PLAK_SVC_CURL_EXIT:-0}" -ne 0 ]; then
+        plak_ui_error "$(plak_service_http_error Sandbox)"
+    else
+        plak_sandbox_error "${PLAK_SVC_STATUS:-000}" "${PLAK_SVC_BODY:-}"
+    fi
+}
+
 plak_sandbox_post() {
     local url="$1" timeout="$2" body="$3" key="$4" quiet="${5:-0}"
     if ! plak_service_http POST "$url" "$timeout" \
@@ -135,173 +473,145 @@ plak_sandbox_post() {
 
 plak_sandbox_store_record() {
     local uuid="$1" subdomain="$2" domain="$3" url="$4" public_url="$5" expires="$6" created="$7"
-    local file
-    file=$(plak_sandbox_file)
-    plak_sandbox_ensure || return 1
-    PLAK_FILE="$file" PLAK_UUID="$uuid" PLAK_SUBDOMAIN="$subdomain" PLAK_DOMAIN="$domain" \
-    PLAK_URL="$url" PLAK_PUBLIC_URL="$public_url" PLAK_EXPIRES="$expires" PLAK_CREATED="$created" \
-    python3 -c '
-import datetime, json, os, tempfile
-path = os.environ["PLAK_FILE"]
-try:
-    with open(path, encoding="utf-8") as fh:
-        doc = json.load(fh)
-except FileNotFoundError:
-    doc = {"version": 1, "sites": {}, "pending": {}}
-except Exception as exc:
-    print("Cannot read %s: %s" % (path, exc), file=__import__("sys").stderr)
-    raise SystemExit(1)
-sites = doc.setdefault("sites", {})
-uuid = os.environ["PLAK_UUID"]
-existing = sites.get(uuid) if isinstance(sites.get(uuid), dict) else {}
-now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-def field(name, fallback=None):
-    value = os.environ.get(name, "")
-    return value if value else fallback
-sites[uuid] = {
-    "uuid": uuid,
-    "subdomain": field("PLAK_SUBDOMAIN", existing.get("subdomain")),
-    "domain": field("PLAK_DOMAIN", existing.get("domain")),
-    "url": field("PLAK_URL", existing.get("url")),
-    "public_url": field("PLAK_PUBLIC_URL", existing.get("public_url")),
-    "expires_at": field("PLAK_EXPIRES", existing.get("expires_at")),
-    "created_at": field("PLAK_CREATED", existing.get("created_at") or now),
-    "updated_at": now,
-}
-subdomain = sites[uuid].get("subdomain")
-if subdomain and isinstance(doc.get("pending"), dict):
-    doc["pending"].pop(subdomain, None)
-fd, tmp = tempfile.mkstemp(prefix=".sandbox-sites.", dir=os.path.dirname(path))
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-finally:
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-'
+    local doc
+    doc=$(PLAK_UUID="$uuid" PLAK_SUBDOMAIN="$subdomain" PLAK_DOMAIN="$domain" \
+        PLAK_URL="$url" PLAK_PUBLIC_URL="$public_url" PLAK_EXPIRES="$expires" \
+        PLAK_CREATED="$created" python3 -c '
+import json, os
+
+rec = {"uuid": os.environ["PLAK_UUID"]}
+for env_name, field in (
+    ("PLAK_SUBDOMAIN", "subdomain"),
+    ("PLAK_DOMAIN", "domain"),
+    ("PLAK_URL", "url"),
+    ("PLAK_PUBLIC_URL", "public_url"),
+    ("PLAK_EXPIRES", "expires_at"),
+    ("PLAK_CREATED", "created_at"),
+):
+    value = os.environ.get(env_name, "")
+    rec[field] = value or None
+
+optional_strings = (
+    ("PLAK_STATUS", "status"),
+    ("PLAK_ORIGIN", "origin"),
+    ("PLAK_VIA", "via"),
+    ("PLAK_SANDBOX_URL", "sandbox_url"),
+    ("PLAK_PANEL_URL", "panel_url"),
+    ("PLAK_SYNCED_AT", "synced_at"),
+    ("PLAK_ERROR_CODE", "error_code"),
+    ("PLAK_ERROR_MESSAGE", "error_message"),
+)
+for env_name, field in optional_strings:
+    if env_name in os.environ:
+        rec[field] = os.environ.get(env_name) or None
+
+if "PLAK_DURATION" in os.environ:
+    raw = os.environ.get("PLAK_DURATION", "")
+    try:
+        rec["duration_hours"] = int(raw) if raw != "" else None
+    except ValueError:
+        rec["duration_hours"] = None
+if "PLAK_PLUGINS" in os.environ:
+    try:
+        plugins = json.loads(os.environ.get("PLAK_PLUGINS") or "[]")
+        rec["plugins"] = [str(value) for value in plugins] if isinstance(plugins, list) else []
+    except Exception:
+        rec["plugins"] = []
+if "PLAK_PANEL_ID" in os.environ:
+    raw = os.environ.get("PLAK_PANEL_ID", "")
+    rec["panel_id"] = int(raw) if raw.isdigit() else None
+if "PLAK_PANEL_USER_ID" in os.environ:
+    raw = os.environ.get("PLAK_PANEL_USER_ID", "")
+    rec["panel_user_id"] = int(raw) if raw.isdigit() else None
+print(json.dumps(rec, sort_keys=True))
+')
+    [ -n "$doc" ] || return 1
+    plak_sandbox_state_store "$doc"
 }
 
 plak_sandbox_pending_key() {
-    local subdomain="$1" file
-    file=$(plak_sandbox_file)
-    [ -f "$file" ] || return 0
-    PLAK_FILE="$file" PLAK_SUBDOMAIN="$subdomain" python3 -c '
-import json, os
-try:
-    with open(os.environ["PLAK_FILE"], encoding="utf-8") as fh:
-        doc = json.load(fh)
-except Exception:
-    raise SystemExit(0)
-rec = (doc.get("pending") or {}).get(os.environ["PLAK_SUBDOMAIN"])
-if isinstance(rec, dict):
-    print(rec.get("idempotency_key") or "")
-'
+    local subdomain="$1" rec
+    rec=$(plak_sandbox_state pending-get "$subdomain" 2>/dev/null)
+    [ -n "$rec" ] || return 0
+    plak_connect_json_get "$rec" "idempotency_key"
 }
 
 plak_sandbox_store_pending() {
     local subdomain="$1" key="$2" email="$3" plugins_json="$4"
-    local file
-    file=$(plak_sandbox_file)
-    plak_sandbox_ensure || return 1
-    PLAK_FILE="$file" PLAK_SUBDOMAIN="$subdomain" PLAK_KEY="$key" PLAK_EMAIL="$email" \
-    PLAK_PLUGINS="$plugins_json" python3 -c '
-import datetime, json, os, tempfile
-path = os.environ["PLAK_FILE"]
-try:
-    with open(path, encoding="utf-8") as fh:
-        doc = json.load(fh)
-except FileNotFoundError:
-    doc = {"version": 1, "sites": {}, "pending": {}}
-except Exception as exc:
-    print("Cannot read %s: %s" % (path, exc), file=__import__("sys").stderr)
-    raise SystemExit(1)
-pending = doc.setdefault("pending", {})
+    local doc
+    doc=$(PLAK_SUBDOMAIN="$subdomain" PLAK_KEY="$key" PLAK_EMAIL="$email" \
+        PLAK_PLUGINS="$plugins_json" PLAK_DURATION="${PLAK_DURATION:-24}" \
+        PLAK_MODE="${PLAK_MODE:-direct}" PLAK_PAYLOAD_HASH="${PLAK_PAYLOAD_HASH:-}" \
+        PLAK_PANEL_URL="${PLAK_PANEL_URL:-}" PLAK_PANEL_USER_ID="${PLAK_PANEL_USER_ID:-}" \
+        python3 -c '
+import json, os
+
+def optional_int(name):
+    raw = os.environ.get(name, "")
+    return int(raw) if raw.isdigit() else None
+
 try:
     plugins = json.loads(os.environ.get("PLAK_PLUGINS") or "[]")
 except Exception:
     plugins = []
-pending[os.environ["PLAK_SUBDOMAIN"]] = {
+rec = {
+    "subdomain": os.environ["PLAK_SUBDOMAIN"],
     "idempotency_key": os.environ["PLAK_KEY"],
     "email": os.environ.get("PLAK_EMAIL") or None,
-    "plugins": plugins,
-    "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "plugins": [str(value) for value in plugins] if isinstance(plugins, list) else [],
+    "duration_hours": optional_int("PLAK_DURATION"),
+    "mode": os.environ.get("PLAK_MODE") or "direct",
+    "payload_hash": os.environ.get("PLAK_PAYLOAD_HASH") or None,
+    "panel_url": os.environ.get("PLAK_PANEL_URL") or None,
+    "panel_user_id": optional_int("PLAK_PANEL_USER_ID"),
 }
-fd, tmp = tempfile.mkstemp(prefix=".sandbox-sites.", dir=os.path.dirname(path))
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-finally:
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-'
+print(json.dumps(rec, sort_keys=True))
+')
+    [ -n "$doc" ] || return 1
+    plak_sandbox_state_pending_put "$doc"
 }
 
 plak_sandbox_remove_pending() {
-    local subdomain="$1" file
-    file=$(plak_sandbox_file)
-    [ -f "$file" ] || return 0
-    PLAK_FILE="$file" PLAK_SUBDOMAIN="$subdomain" python3 -c '
-import json, os, tempfile
-path = os.environ["PLAK_FILE"]
-try:
-    with open(path, encoding="utf-8") as fh:
-        doc = json.load(fh)
-except Exception:
-    raise SystemExit(0)
-pending = doc.get("pending")
-if not isinstance(pending, dict) or os.environ["PLAK_SUBDOMAIN"] not in pending:
-    raise SystemExit(0)
-pending.pop(os.environ["PLAK_SUBDOMAIN"], None)
-fd, tmp = tempfile.mkstemp(prefix=".sandbox-sites.", dir=os.path.dirname(path))
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-finally:
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-'
+    local subdomain="$1"
+    plak_sandbox_state pending-remove "$subdomain" >/dev/null 2>&1 || true
 }
 
 plak_sandbox_record() {
-    local selector="$1" file
-    file=$(plak_sandbox_file)
-    [ -f "$file" ] || return 0
-    PLAK_FILE="$file" PLAK_SEL="$selector" python3 -c '
-import json, os
+    local selector="$1"
+    plak_sandbox_state get "$selector" 2>/dev/null
+}
+
+plak_sandbox_payload_hash() {
+    local subdomain="$1" email="$2" plugins_json="$3" hours="$4" mode="$5" panel_url="$6" panel_user="$7"
+    PLAK_SUB="$subdomain" PLAK_EMAIL="$email" PLAK_PLUGINS="$plugins_json" \
+    PLAK_HOURS="$hours" PLAK_MODE="$mode" PLAK_PANEL_URL="$panel_url" \
+    PLAK_PANEL_USER="$panel_user" python3 -c '
+import hashlib, json, os
+
 try:
-    with open(os.environ["PLAK_FILE"], encoding="utf-8") as fh:
-        doc = json.load(fh)
+    plugins = json.loads(os.environ.get("PLAK_PLUGINS") or "[]")
 except Exception:
-    raise SystemExit(0)
-sel = os.environ["PLAK_SEL"]
-sites = doc.get("sites") or {}
-rec = sites.get(sel)
-if not isinstance(rec, dict):
-    for item in sites.values():
-        if isinstance(item, dict) and str(item.get("subdomain") or "") == sel:
-            rec = item
-            break
-if isinstance(rec, dict):
-    print(json.dumps(rec, sort_keys=True))
+    plugins = []
+doc = {
+    "subdomain": os.environ["PLAK_SUB"],
+    "email": os.environ.get("PLAK_EMAIL") or None,
+    "plugins": sorted(str(value) for value in plugins) if isinstance(plugins, list) else [],
+    "duration_hours": int(os.environ.get("PLAK_HOURS") or "0"),
+    "mode": os.environ.get("PLAK_MODE") or "direct",
+    "panel_url": os.environ.get("PLAK_PANEL_URL") or None,
+    "panel_user_id": os.environ.get("PLAK_PANEL_USER") or None,
+}
+raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+print(hashlib.sha256(raw).hexdigest())
 '
 }
 
-plak_sandbox_json_flag() {
-    local a rest=()
-    SANDBOX_JSON=0
-    for a in "$@"; do
-        case "$a" in --json) SANDBOX_JSON=1 ;; *) rest+=("$a") ;; esac
-    done
-    SANDBOX_ARGS=(${rest[@]+"${rest[@]}"})
+plak_sandbox_plugins_json() {
+    printf '%s\n' "$@" | python3 -c '
+import json, sys
+values = [line.strip() for line in sys.stdin if line.strip()]
+print(json.dumps(list(dict.fromkeys(values))))
+'
 }
 
 plak_sandbox_validate_subdomain() {
@@ -310,47 +620,343 @@ plak_sandbox_validate_subdomain() {
     [ "${#sub}" -le 30 ] || { plak_ui_error "Invalid subdomain: maximum 30 characters."; return 1; }
 }
 
-plak_sandbox_create() {
-    local subdomain="" email="" timeout=180 key_opt="" json=0
-    local plugins=()
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --email) email="$2"; shift 2 ;;
-            --email=*) email="${1#*=}"; shift 1 ;;
-            --plugin) plugins+=("$2"); shift 2 ;;
-            --plugin=*) plugins+=("${1#*=}"); shift 1 ;;
-            --timeout) timeout="$2"; shift 2 ;;
-            --idempotency-key) key_opt="$2"; shift 2 ;;
-            --json) json=1; shift 1 ;;
-            -*) plak_ui_error "Unknown flag: $1"; return 1 ;;
-            *) subdomain="$1"; shift 1 ;;
-        esac
-    done
-    case "$timeout" in ''|*[!0-9]*) plak_ui_error "Invalid --timeout '$timeout'."; return 1 ;; esac
-    [ -n "$subdomain" ] || { plak_ui_error "Usage: plak sandbox create <subdomain> [--email EMAIL] [--plugin NAME]"; return 1; }
-    plak_sandbox_validate_subdomain "$subdomain" || return 1
-    local plugin
-    for plugin in ${plugins[@]+"${plugins[@]}"}; do
-        case "$plugin" in wpcodeboxide|devkit|fluentsnippets) ;; *) plak_ui_error "Invalid --plugin '$plugin' (allowed: wpcodeboxide, devkit, fluentsnippets)."; return 1 ;; esac
-    done
-    if [ -n "$key_opt" ] && [ "${#key_opt}" -gt 120 ]; then
-        plak_ui_error "Invalid --idempotency-key: maximum 120 characters."
+plak_sandbox_parse_duration() {
+    local raw="$1" number unit hours
+    number="${raw%[hd]}"
+    unit="${raw#"$number"}"
+    case "$number" in ''|*[!0-9]*) plak_ui_error "Invalid --duration '$raw' (use 24h, 3d, 7d, 14d or 30d)."; return 1 ;; esac
+    case "$unit" in
+        d) hours=$((10#$number * 24)) ;;
+        h|'') hours=$((10#$number)) ;;
+        *) plak_ui_error "Invalid --duration '$raw' (use h for hours or d for days)."; return 1 ;;
+    esac
+    if [ "$hours" -lt 1 ] || [ "$hours" -gt 8760 ]; then
+        plak_ui_error "Invalid --duration '$raw'."
         return 1
     fi
+    printf '%s\n' "$hours"
+}
 
-    local pending_key key
-    pending_key=$(plak_sandbox_pending_key "$subdomain")
+plak_sandbox_duration_text() {
+    local hours="${1:-}"
+    case "$hours" in ''|*[!0-9]*) printf '%s' "-" ; return 0 ;; esac
+    if [ "$hours" -eq 24 ]; then
+        printf '24h'
+    elif [ $((hours % 24)) -eq 0 ]; then
+        printf '%sd' "$((hours / 24))"
+    else
+        printf '%sh' "$hours"
+    fi
+}
+
+plak_sandbox_now() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+# --- Panel client -----------------------------------------------------------
+
+plak_sandbox_connected() {
+    plak_connect_load >/dev/null 2>&1 || return 1
+    SANDBOX_PANEL_URL="$PLAK_SAVED_PANEL"
+    SANDBOX_PANEL_TOKEN="$PLAK_SAVED_TOKEN"
+    SANDBOX_PANEL_USER_ID=$(plak_connect_json_get "${PLAK_SAVED_USER_JSON:-}" "id")
+    SANDBOX_PANEL_SCOPES="${PLAK_SAVED_SCOPES_JSON:-}"
+    return 0
+}
+
+plak_sandbox_has_scope() {
+    local scope="$1"
+    [ -n "${SANDBOX_PANEL_SCOPES:-}" ] || return 0
+    PLAK_SCOPES="$SANDBOX_PANEL_SCOPES" PLAK_SCOPE="$scope" python3 -c '
+import json, os
+try:
+    scopes = json.loads(os.environ.get("PLAK_SCOPES") or "[]")
+except Exception:
+    raise SystemExit(0)
+raise SystemExit(0 if os.environ.get("PLAK_SCOPE") in scopes else 1)
+'
+}
+
+plak_sandbox_scope_error() {
+    local scope="$1"
+    case "$scope" in
+        sandboxes:read) plak_ui_error "Token lacks sandboxes:read. Run 'plak connect' (pairing grants it by default) or create a key with sandboxes:read in Perfil > API Keys." ;;
+        *) plak_ui_error "Token lacks sandboxes:write. Run 'plak connect' (pairing grants it by default) or create a key with sandboxes:write in Perfil > API Keys." ;;
+    esac
+}
+
+plak_sandbox_panel_network_error() {
+    case "${PLAK_HTTP_CURL_EXIT:-0}" in
+        6) plak_ui_error "Could not resolve the panel hostname. Check the network and 'plak connect status'." ;;
+        7) plak_ui_error "Could not connect to the panel (connection refused). Check the network and 'plak connect status'." ;;
+        28) plak_ui_error "The panel took too long to respond (timeout). The sandbox request may still be processing; retry the same command." ;;
+        35|51|60) plak_ui_error "Could not establish a secure connection to the panel (TLS/certificate). Check the panel URL and 'plak connect status'." ;;
+        *) plak_ui_error "Panel unreachable (curl error ${PLAK_HTTP_CURL_EXIT:-unknown}). Check the network and 'plak connect status'." ;;
+    esac
+}
+
+plak_sandbox_panel_error() {
+    local status="$1" body="$2" msg allowed
+    msg=$(plak_sandbox_error_body "$body")
+    case "$status" in
+        401)
+            plak_ui_error "Token invalid, revoked or expired. Run 'plak connect' to reconnect."
+            ;;
+        403)
+            plak_ui_error "Token lacks sandbox access (sandboxes:read/sandboxes:write). Run 'plak connect' or create a key with those scopes in Perfil > API Keys."
+            ;;
+        404)
+            plak_ui_error "Sandbox not found on this panel."
+            ;;
+        409)
+            plak_ui_error "Sandbox conflict: ${msg:-idempotency conflict}."
+            ;;
+        422)
+            plak_ui_error "Sandbox rejected the request: ${msg:-invalid input}."
+            allowed=$(plak_connect_json_get "$body" "allowed_durations_hours")
+            [ -n "$allowed" ] && plak_ui_error "Allowed durations: $(plak_sandbox_hours_list_text "$allowed")."
+            allowed=$(plak_connect_json_get "$body" "allowed_plugins")
+            [ -n "$allowed" ] && plak_ui_error "Allowed plugins: $(plak_sandbox_json_list_text "$allowed")."
+            ;;
+        429)
+            plak_ui_error "Panel rate limit reached${PLAK_HTTP_RETRY_AFTER:+ (retry after ${PLAK_HTTP_RETRY_AFTER}s)}. Try again later."
+            ;;
+        503)
+            plak_ui_error "The panel cannot process sandboxes right now: ${msg:-temporarily unavailable}."
+            ;;
+        5??)
+            plak_ui_error "The panel is temporarily unavailable (HTTP $status). If the request was a create, it may still be processing; retry the same command."
+            ;;
+        *)
+            plak_ui_error "Panel request failed (HTTP ${status:-unknown}): ${msg}."
+            ;;
+    esac
+    return 0
+}
+
+# Panel API call. Sets SANDBOX_PANEL_BODY on 2xx. Args: METHOD PATH [BODY]
+# [IDEMPOTENCY_KEY] [QUIET]. Never follows redirects or sends the token to
+# another origin.
+plak_sandbox_panel_call() {
+    local method="$1" path="$2" body="${3:-}" key="${4:-}" quiet="${5:-0}"
+    local -a headers=()
+    [ -n "$key" ] && headers+=("Idempotency-Key: $key")
+    if ! plak_connect_http "$method" "$SANDBOX_PANEL_URL$path" "$body" \
+        "$SANDBOX_PANEL_TOKEN" "${PLAK_CF_ACCESS_TOKEN:-}" \
+        ${headers[@]+"${headers[@]}"}; then
+        [ "$quiet" -eq 1 ] || plak_sandbox_panel_network_error
+        return 1
+    fi
+    case "$PLAK_HTTP_STATUS" in
+        200|201|202)
+            SANDBOX_PANEL_BODY="$PLAK_HTTP_BODY"
+            return 0
+            ;;
+        *)
+            [ "$quiet" -eq 1 ] || plak_sandbox_panel_error "$PLAK_HTTP_STATUS" "$PLAK_HTTP_BODY"
+            return 1
+            ;;
+    esac
+}
+
+# Fetch every page of /api/v1/sandboxes. Each response body is stored as one
+# JSON line so the renderer can merge without jq.
+plak_sandbox_panel_fetch_pages() {
+    local pages_file="$1" page=1 body last
+    : > "$pages_file" || return 1
+    while :; do
+        if ! plak_sandbox_panel_call GET "/api/v1/sandboxes?per_page=100&page=$page" "" "" 1; then
+            case "${PLAK_HTTP_STATUS:-}" in
+                404) ;;
+                *) plak_sandbox_panel_error "${PLAK_HTTP_STATUS:-000}" "${PLAK_HTTP_BODY:-}" ;;
+            esac
+            return 1
+        fi
+        body="$SANDBOX_PANEL_BODY"
+        printf '%s\n' "$body" >> "$pages_file"
+        last=$(plak_connect_json_get "$body" "meta.last_page")
+        case "$last" in ''|*[!0-9]*) break ;; esac
+        [ "$page" -ge "$last" ] && break
+        [ "$page" -ge 100 ] && break
+        page=$((page + 1))
+    done
+}
+
+plak_sandbox_panel_find() {
+    local selector="$1" body pages_file
+    SANDBOX_PANEL_RECORD=""
+    case "$selector" in
+        *[!A-Za-z0-9-]*) return 1 ;;
+    esac
+    if [[ "$selector" =~ ^[0-9]+$ ]] && [ "${#selector}" -le 12 ]; then
+        if plak_sandbox_panel_call GET "/api/v1/sandboxes/$selector" "" "" 1; then
+            body="$SANDBOX_PANEL_BODY"
+            SANDBOX_PANEL_RECORD=$(plak_connect_json_get "$body" "data")
+            if [ -n "$SANDBOX_PANEL_RECORD" ] && [ "$SANDBOX_PANEL_RECORD" != "{}" ]; then
+                return 0
+            fi
+            return 1
+        fi
+        case "${PLAK_HTTP_STATUS:-}" in
+            404) : ;;
+            *) plak_sandbox_panel_error "${PLAK_HTTP_STATUS:-000}" "${PLAK_HTTP_BODY:-}"; return 1 ;;
+        esac
+    fi
+    if ! plak_sandbox_panel_call GET "/api/v1/sandboxes?subdomain=$selector&per_page=100" "" "" 1; then
+        case "${PLAK_HTTP_STATUS:-}" in
+            404) ;;
+            *) plak_sandbox_panel_error "${PLAK_HTTP_STATUS:-000}" "${PLAK_HTTP_BODY:-}" ;;
+        esac
+        return 1
+    fi
+    body="$SANDBOX_PANEL_BODY"
+    SANDBOX_PANEL_RECORD=$(PLAK_DOC="$body" PLAK_SEL="$selector" python3 -c '
+import json, os
+try:
+    doc = json.loads(os.environ["PLAK_DOC"])
+except Exception:
+    raise SystemExit(0)
+selector = os.environ["PLAK_SEL"]
+for item in doc.get("data") or []:
+    if not isinstance(item, dict):
+        continue
+    if str(item.get("subdomain") or "") == selector or str(item.get("uuid") or "") == selector:
+        print(json.dumps(item, sort_keys=True))
+        break
+')
+    if [ -n "$SANDBOX_PANEL_RECORD" ]; then
+        return 0
+    fi
+    # The panel filters by subdomain only; a UUID selector needs a full walk.
+    [ "${#selector}" -ge 20 ] || return 1
+    pages_file=$(mktemp) || return 1
+    if plak_sandbox_panel_fetch_pages "$pages_file"; then
+        SANDBOX_PANEL_RECORD=$(PLAK_PAGES="$pages_file" PLAK_SEL="$selector" python3 -c '
+import json, os
+selector = os.environ["PLAK_SEL"]
+with open(os.environ["PLAK_PAGES"], encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            doc = json.loads(line)
+        except Exception:
+            continue
+        for item in doc.get("data") or []:
+            if isinstance(item, dict) and str(item.get("uuid") or "") == selector:
+                print(json.dumps(item, sort_keys=True))
+                raise SystemExit(0)
+')
+    fi
+    rm -f "$pages_file"
+    [ -n "$SANDBOX_PANEL_RECORD" ]
+}
+
+# --- Shared create helpers --------------------------------------------------
+
+plak_sandbox_validate_offline_plugins() {
+    local plugin
+    for plugin in "$@"; do
+        case "$plugin" in
+            wpcodeboxide|devkit|fluentsnippets) ;;
+            *) plak_ui_error "Invalid --plugin '$plugin' (allowed: wpcodeboxide, devkit, fluentsnippets)."; return 1 ;;
+        esac
+    done
+}
+
+plak_sandbox_duration_allowed() {
+    local hours="$1" durations="$2"
+    PLAK_HOURS="$hours" PLAK_DURATIONS="$durations" python3 -c '
+import json, os
+try:
+    values = json.loads(os.environ.get("PLAK_DURATIONS") or "[]")
+except Exception:
+    raise SystemExit(1)
+try:
+    hours = int(os.environ.get("PLAK_HOURS") or "0")
+except ValueError:
+    raise SystemExit(1)
+raise SystemExit(0 if hours in [int(value) for value in values if str(value).isdigit()] else 1)
+'
+}
+
+plak_sandbox_plugins_allowed() {
+    local requested="$1" allowed="$2"
+    PLAK_PLUGINS="$requested" PLAK_ALLOWED="$allowed" python3 -c '
+import json, os
+try:
+    requested = json.loads(os.environ.get("PLAK_PLUGINS") or "[]")
+    allowed = json.loads(os.environ.get("PLAK_ALLOWED") or "[]")
+except Exception:
+    raise SystemExit(1)
+allowed = {str(value) for value in allowed}
+raise SystemExit(0 if all(str(value) in allowed for value in requested) else 1)
+'
+}
+
+plak_sandbox_report_create() {
+    local site_url="$1" public_url="$2" expires="$3" duration="$4" mode="$5"
+    local wp_user="${6:-}" wp_pass="${7:-}" db_name="${8:-}" db_user="${9:-}" db_pass="${10:-}" db_host="${11:-}"
+    echo "Sandbox created: ${site_url:-?}"
+    [ -n "$public_url" ] && echo "Info page: $public_url"
+    [ -n "$duration" ] && echo "Duration: $(plak_sandbox_duration_text "$duration")${expires:+ (expires $expires)}"
+    [ -n "$wp_user" ] && echo "WordPress: $wp_user / ${wp_pass:-?}"
+    if [ -n "$db_name" ] || [ -n "$db_user" ]; then
+        echo "Database: ${db_name:-?} / ${db_user:-?} / ${db_pass:-?}${db_host:+ @ $db_host}"
+    fi
+    if [ -n "$wp_user" ]; then
+        echo "Anyone with the info page can administer the sandbox; share the site URL for view-only access."
+        echo "The CLI did not store the passwords; save them now or use the email/info page."
+    else
+        echo "Credentials are not available yet; run 'plak sandbox show <uuid> --secrets' or open the info page."
+    fi
+    if [ "$mode" = "panel" ]; then
+        echo "Linked to your panel account."
+    elif [ "$mode" = "offline" ]; then
+        echo "Created offline; run 'plak sandbox sync' when connected to show it in the panel."
+    fi
+    return 0
+}
+
+# --- create: direct/public 24h flow ----------------------------------------
+
+plak_sandbox_create_direct() {
+    local subdomain="$1" email="$2" plugins_json="$3" key_opt="$4" timeout="$5" json="$6"
+    local plugins=()
+    local plugin
+    while IFS= read -r plugin; do
+        [ -n "$plugin" ] && plugins+=("$plugin")
+    done < <(PLAK_PLUGINS="$plugins_json" python3 -c '
+import json, os
+try:
+    values = json.loads(os.environ.get("PLAK_PLUGINS") or "[]")
+except Exception:
+    values = []
+for value in values:
+    print(value)
+')
+    plak_sandbox_validate_offline_plugins ${plugins[@]+"${plugins[@]}"} || return 1
+
+    local payload_hash pending pending_key pending_hash pending_mode key
+    payload_hash=$(plak_sandbox_payload_hash "$subdomain" "$email" "$plugins_json" 24 direct "" "")
+    pending=$(plak_sandbox_state pending-get "$subdomain" 2>/dev/null)
+    pending_key=$(plak_connect_json_get "$pending" "idempotency_key")
+    pending_hash=$(plak_connect_json_get "$pending" "payload_hash")
+    pending_mode=$(plak_connect_json_get "$pending" "mode")
+
     if [ -n "$key_opt" ]; then
         key="$key_opt"
-    elif [ -n "$pending_key" ]; then
+    elif [ -n "$pending_key" ] && [ "$pending_hash" = "$payload_hash" ] && [ "$pending_mode" = "direct" ]; then
         key="$pending_key"
-        [ "$json" -eq 0 ] && echo "Resuming pending creation for '$subdomain' with its idempotency key."
+        [ "$json" -eq 0 ] && echo "Resuming pending creation for '$subdomain' with its idempotency key." >&2
     else
         key=$(python3 -c 'import uuid; print("plak-sandbox-" + uuid.uuid4().hex)')
+        if [ -n "$pending_key" ] && [ "$json" -eq 0 ]; then
+            echo "Options changed for '$subdomain'; starting a new idempotency key." >&2
+        fi
     fi
 
-    local plugins_json
-    plugins_json=$(printf '%s\n' ${plugins[@]+"${plugins[@]}"} | python3 -c 'import json,sys; print(json.dumps([line.strip() for line in sys.stdin if line.strip()]))')
     local body
     body=$(PLAK_SUB="$subdomain" PLAK_EMAIL="$email" PLAK_PLUGINS="$plugins_json" python3 -c '
 import json, os
@@ -362,7 +968,8 @@ if plugins:
     doc["plugins"] = plugins
 print(json.dumps(doc, sort_keys=True))
 ')
-    plak_sandbox_store_pending "$subdomain" "$key" "$email" "$plugins_json" || return 1
+    PLAK_DURATION=24 PLAK_MODE=direct PLAK_PAYLOAD_HASH="$payload_hash" \
+        plak_sandbox_store_pending "$subdomain" "$key" "$email" "$plugins_json" || return 1
 
     local base url attempt=1
     base=$(plak_sandbox_base) || return 1
@@ -413,7 +1020,11 @@ print(json.dumps(doc, sort_keys=True))
         plak_ui_error "Invalid sandbox response: missing site uuid."
         return 1
     fi
-    plak_sandbox_store_record "$site_uuid" "$subdomain" "$site_domain" "$site_url" "$public_url" "$expires" "$created" || \
+    PLAK_STATUS=active PLAK_DURATION=24 PLAK_PLUGINS="$plugins_json" \
+    PLAK_ORIGIN=cli PLAK_VIA=direct PLAK_SANDBOX_URL="$base" \
+    PLAK_SYNCED_AT="" \
+        plak_sandbox_store_record "$site_uuid" "$subdomain" "$site_domain" "$site_url" \
+        "$public_url" "$expires" "$created" || \
         echo "Warning: the sandbox exists, but its local metadata could not be saved." >&2
 
     if [ "$json" -eq 1 ]; then
@@ -427,103 +1038,704 @@ print(json.dumps(doc, sort_keys=True))
     db_user=$(plak_connect_json_get "$body_out" "credentials.database.username")
     db_pass=$(plak_connect_json_get "$body_out" "credentials.database.password")
     db_host=$(plak_connect_json_get "$body_out" "credentials.database.host")
-    echo "Sandbox created: ${site_url:-?}"
-    [ -n "$public_url" ] && echo "Info page: $public_url"
-    [ -n "$wp_user" ] && echo "WordPress: $wp_user / ${wp_pass:-?}"
-    if [ -n "$db_name" ] || [ -n "$db_user" ]; then
-        echo "Database: ${db_name:-?} / ${db_user:-?} / ${db_pass:-?}${db_host:+ @ $db_host}"
-    fi
-    [ -n "$expires" ] && echo "Expires: $expires"
-    echo "Anyone with the info page can administer the sandbox; share the site URL for view-only access."
-    echo "The CLI did not store the passwords; save them now or use the email/info page."
+    plak_sandbox_report_create "$site_url" "$public_url" "$expires" 24 offline \
+        "$wp_user" "$wp_pass" "$db_name" "$db_user" "$db_pass" "$db_host"
 }
 
-plak_sandbox_list() {
-    local json=0
-    for a in "$@"; do case "$a" in --json) json=1 ;; esac; done
-    local file
-    file=$(plak_sandbox_file)
-    if [ ! -f "$file" ]; then
-        if [ "$json" -eq 1 ]; then printf '{"data":[]}\n'; else echo "No sandbox sites recorded on this machine."; fi
+# --- create: connected panel flow ------------------------------------------
+
+plak_sandbox_create_panel() {
+    local subdomain="$1" email="$2" hours="$3" plugins_json="$4" key_opt="$5" timeout="$6" poll="$7" json="$8"
+
+    local options durations plugins sandbox_url max_duration
+    if ! plak_sandbox_panel_call GET "/api/v1/sandboxes/options" "" "" 1; then
+        if [ "${PLAK_HTTP_STATUS:-}" = "404" ]; then
+            plak_ui_error "This panel does not expose the sandbox API yet. Use 'plak sandbox create $subdomain --offline' for 24h or upgrade the panel."
+        else
+            plak_sandbox_panel_error "${PLAK_HTTP_STATUS:-000}" "${PLAK_HTTP_BODY:-}"
+        fi
+        return 1
+    fi
+    options="$SANDBOX_PANEL_BODY"
+    durations=$(plak_connect_json_get "$options" "data.durations_hours")
+    plugins=$(plak_connect_json_get "$options" "data.plugins")
+    sandbox_url=$(plak_connect_json_get "$options" "data.sandbox_url")
+    max_duration=$(plak_connect_json_get "$options" "data.max_duration_hours")
+    if [ -z "$durations" ] || [ "$durations" = "[]" ]; then
+        plak_ui_error "The panel did not return available sandbox durations. Reconnect or use 'plak sandbox create $subdomain --offline' for 24h."
+        return 1
+    fi
+
+    if ! plak_sandbox_duration_allowed "$hours" "$durations"; then
+        plak_ui_error "Duration ${hours}h is not available for this account. Allowed: $(plak_sandbox_hours_list_text "$durations")${max_duration:+ (max ${max_duration}h)}."
+        return 1
+    fi
+    if [ "$plugins_json" != "[]" ] && ! plak_sandbox_plugins_allowed "$plugins_json" "$plugins"; then
+        plak_ui_error "A selected plugin is not available. Allowed: $(plak_sandbox_json_list_text "$plugins")."
+        return 1
+    fi
+    [ -n "$sandbox_url" ] || sandbox_url=$(plak_sandbox_base) || return 1
+    sandbox_url="${sandbox_url%/}"
+
+    local payload_hash pending pending_key pending_hash pending_mode pending_panel pending_user
+    local key
+    payload_hash=$(plak_sandbox_payload_hash "$subdomain" "$email" "$plugins_json" "$hours" panel "$SANDBOX_PANEL_URL" "$SANDBOX_PANEL_USER_ID")
+    pending=$(plak_sandbox_state pending-get "$subdomain" 2>/dev/null)
+    pending_key=$(plak_connect_json_get "$pending" "idempotency_key")
+    pending_hash=$(plak_connect_json_get "$pending" "payload_hash")
+    pending_mode=$(plak_connect_json_get "$pending" "mode")
+    pending_panel=$(plak_connect_json_get "$pending" "panel_url")
+    pending_user=$(plak_connect_json_get "$pending" "panel_user_id")
+
+    if [ -n "$key_opt" ]; then
+        key="$key_opt"
+    elif [ -n "$pending_key" ] && [ "$pending_hash" = "$payload_hash" ] && \
+        [ "$pending_mode" = "panel" ] && [ "$pending_panel" = "$SANDBOX_PANEL_URL" ] && \
+        [ "$pending_user" = "$SANDBOX_PANEL_USER_ID" ]; then
+        key="$pending_key"
+        [ "$json" -eq 0 ] && echo "Resuming pending panel creation for '$subdomain' with its idempotency key." >&2
+    else
+        key=$(python3 -c 'import uuid; print("plak-sandbox-" + uuid.uuid4().hex)')
+        if [ -n "$pending_key" ] && [ "$json" -eq 0 ]; then
+            echo "Options changed for '$subdomain'; starting a new idempotency key." >&2
+        fi
+    fi
+
+    local body
+    body=$(PLAK_SUB="$subdomain" PLAK_EMAIL="$email" PLAK_PLUGINS="$plugins_json" PLAK_HOURS="$hours" python3 -c '
+import json, os
+doc = {"subdomain": os.environ["PLAK_SUB"], "duration_hours": int(os.environ["PLAK_HOURS"])}
+if os.environ.get("PLAK_EMAIL"):
+    doc["email"] = os.environ["PLAK_EMAIL"]
+plugins = json.loads(os.environ.get("PLAK_PLUGINS") or "[]")
+if plugins:
+    doc["plugins"] = plugins
+print(json.dumps(doc, sort_keys=True))
+')
+    PLAK_DURATION="$hours" PLAK_MODE=panel PLAK_PAYLOAD_HASH="$payload_hash" \
+    PLAK_PANEL_URL="$SANDBOX_PANEL_URL" PLAK_PANEL_USER_ID="$SANDBOX_PANEL_USER_ID" \
+        plak_sandbox_store_pending "$subdomain" "$key" "$email" "$plugins_json" || return 1
+
+    local attempt=1 rc body_out panel_id status site_uuid
+    while :; do
+        plak_sandbox_panel_call POST "/api/v1/sandboxes" "$body" "$key" 1
+        rc=$?
+        if [ "$rc" -eq 0 ]; then break; fi
+        local retry=0
+        case "${PLAK_HTTP_CURL_EXIT:-0}" in
+            28|52|56) retry=1 ;;
+        esac
+        case "${PLAK_HTTP_STATUS:-}" in
+            5??|000) retry=1 ;;
+        esac
+        if [ "$attempt" -lt 2 ] && [ "$retry" -eq 1 ]; then
+            [ "$json" -eq 0 ] && echo "Panel request was interrupted; retrying safely..." >&2
+            attempt=$((attempt + 1))
+            continue
+        fi
+        if [ "${PLAK_HTTP_CURL_EXIT:-0}" -ne 0 ]; then
+            plak_sandbox_panel_network_error
+            plak_ui_error "Re-run 'plak sandbox create $subdomain' to retry safely with the same idempotency key; the panel may still be processing it."
+        else
+            plak_sandbox_panel_error "$PLAK_HTTP_STATUS" "$PLAK_HTTP_BODY"
+            case "$PLAK_HTTP_STATUS" in
+                409|4[0-9][0-9])
+                    plak_sandbox_remove_pending "$subdomain"
+                    ;;
+                *)
+                    plak_ui_error "Re-run 'plak sandbox create $subdomain' to retry safely with the same idempotency key; the panel may still be processing it."
+                    ;;
+            esac
+        fi
+        return 1
+    done
+
+    body_out="$SANDBOX_PANEL_BODY"
+    panel_id=$(plak_connect_json_get "$body_out" "data.id")
+    status=$(plak_connect_json_get "$body_out" "data.status")
+    site_uuid=$(plak_connect_json_get "$body_out" "data.uuid")
+    if [ -z "$panel_id" ]; then
+        [ "$json" -eq 1 ] && printf '%s\n' "$body_out"
+        plak_ui_error "Invalid panel response: missing sandbox id."
+        return 1
+    fi
+
+    if [ "$status" != "active" ]; then
+        local deadline
+        deadline=$(( $(date +%s) + timeout ))
+        while :; do
+            if [ "$status" = "failed" ] || [ "$status" = "expired" ]; then
+                plak_sandbox_remove_pending "$subdomain"
+                local failure_message failure_code
+                failure_message=$(plak_connect_json_get "$body_out" "data.error_message")
+                failure_code=$(plak_connect_json_get "$body_out" "data.error_code")
+                if [ "$status" = "expired" ]; then
+                    plak_ui_error "The panel reports this sandbox as expired."
+                else
+                    plak_ui_error "The panel could not create the sandbox${failure_message:+: $failure_message}."
+                fi
+                [ -n "$failure_code" ] && plak_ui_error "Error code: $failure_code."
+                return 1
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+                plak_ui_error "The sandbox is still being created in the panel (id $panel_id). It will keep processing; check 'plak sandbox list' or retry later."
+                return 1
+            fi
+            sleep "$poll"
+            if ! plak_sandbox_panel_call GET "/api/v1/sandboxes/$panel_id" "" "" 1; then
+                case "${PLAK_HTTP_STATUS:-}" in
+                    429)
+                        local wait_seconds="${PLAK_HTTP_RETRY_AFTER:-$poll}"
+                        case "$wait_seconds" in ''|*[!0-9]*) wait_seconds="$poll" ;; esac
+                        sleep "$wait_seconds"
+                        continue
+                        ;;
+                    5??|000|408|425) continue ;;
+                esac
+                plak_sandbox_panel_error "$PLAK_HTTP_STATUS" "$PLAK_HTTP_BODY"
+                return 1
+            fi
+            body_out="$SANDBOX_PANEL_BODY"
+            status=$(plak_connect_json_get "$body_out" "data.status")
+            site_uuid=$(plak_connect_json_get "$body_out" "data.uuid")
+            [ "$status" = "active" ] && break
+        done
+    fi
+
+    if [ -z "$site_uuid" ]; then
+        plak_ui_error "The panel marked the sandbox active but did not return its UUID."
+        return 1
+    fi
+
+    local site_domain site_url public_url expires created duration plugins_out
+    site_domain=$(plak_connect_json_get "$body_out" "data.domain")
+    site_url=$(plak_connect_json_get "$body_out" "data.url")
+    public_url=$(plak_connect_json_get "$body_out" "data.public_url")
+    expires=$(plak_connect_json_get "$body_out" "data.expires_at")
+    created=$(plak_connect_json_get "$body_out" "data.created_at")
+    duration=$(plak_connect_json_get "$body_out" "data.duration_hours")
+    [ -n "$duration" ] || duration="$hours"
+    plugins_out=$(plak_connect_json_get "$body_out" "data.plugins")
+    [ -n "$plugins_out" ] || plugins_out="$plugins_json"
+
+    PLAK_STATUS=active PLAK_DURATION="$duration" PLAK_PLUGINS="$plugins_out" \
+    PLAK_ORIGIN=cli PLAK_VIA=panel PLAK_SANDBOX_URL="$sandbox_url" \
+    PLAK_PANEL_URL="$SANDBOX_PANEL_URL" PLAK_PANEL_USER_ID="$SANDBOX_PANEL_USER_ID" \
+    PLAK_PANEL_ID="$panel_id" PLAK_SYNCED_AT="$(plak_sandbox_now)" \
+        plak_sandbox_store_record "$site_uuid" "$subdomain" "$site_domain" "$site_url" \
+        "$public_url" "$expires" "$created" || \
+        echo "Warning: the sandbox exists, but its local metadata could not be saved." >&2
+
+    local public_body=""
+    plak_sandbox_try_public "$sandbox_url" "$site_uuid" 20 && public_body="$PLAK_SANDBOX_PUBLIC_BODY"
+
+    if [ "$json" -eq 1 ]; then
+        PLAK_PANEL_BODY="$body_out" PLAK_PUBLIC_BODY="$public_body" python3 -c '
+import json, os
+panel = json.loads(os.environ.get("PLAK_PANEL_BODY") or "{}")
+doc = {"site": panel.get("data") or {}, "meta": panel.get("meta") or {}}
+try:
+    public = json.loads(os.environ.get("PLAK_PUBLIC_BODY") or "{}")
+except Exception:
+    public = {}
+if isinstance(public.get("credentials"), dict):
+    doc["credentials"] = public["credentials"]
+print(json.dumps(doc, sort_keys=True))
+'
         return 0
     fi
-    PLAK_FILE="$file" PLAK_JSON="$json" python3 -c '
-import datetime, json, os, sys
-try:
-    with open(os.environ["PLAK_FILE"], encoding="utf-8") as fh:
-        doc = json.load(fh)
-except Exception as exc:
-    print("Cannot read %s: %s" % (os.environ["PLAK_FILE"], exc), file=sys.stderr)
-    raise SystemExit(1)
+
+    local wp_user="" wp_pass="" db_name="" db_user="" db_pass="" db_host=""
+    if [ -n "$public_body" ]; then
+        wp_user=$(plak_connect_json_get "$public_body" "credentials.wordpress.username")
+        wp_pass=$(plak_connect_json_get "$public_body" "credentials.wordpress.password")
+        db_name=$(plak_connect_json_get "$public_body" "credentials.database.name")
+        db_user=$(plak_connect_json_get "$public_body" "credentials.database.username")
+        db_pass=$(plak_connect_json_get "$public_body" "credentials.database.password")
+        db_host=$(plak_connect_json_get "$public_body" "credentials.database.host")
+    fi
+    plak_sandbox_report_create "$site_url" "$public_url" "$expires" "$duration" panel \
+        "$wp_user" "$wp_pass" "$db_name" "$db_user" "$db_pass" "$db_host"
+}
+
+plak_sandbox_create() {
+    local subdomain="" email="" timeout=180 poll=5 duration_raw="" offline=0 key_opt="" json=0
+    local plugins=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --email) email="$2"; shift 2 ;;
+            --email=*) email="${1#*=}"; shift 1 ;;
+            --plugin) plugins+=("$2"); shift 2 ;;
+            --plugin=*) plugins+=("${1#*=}"); shift 1 ;;
+            --duration) duration_raw="$2"; shift 2 ;;
+            --duration=*) duration_raw="${1#*=}"; shift 1 ;;
+            --timeout) timeout="$2"; shift 2 ;;
+            --poll) poll="$2"; shift 2 ;;
+            --offline) offline=1; shift 1 ;;
+            --idempotency-key) key_opt="$2"; shift 2 ;;
+            --json) json=1; shift 1 ;;
+            -*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *) subdomain="$1"; shift 1 ;;
+        esac
+    done
+    case "$timeout" in ''|*[!0-9]*) plak_ui_error "Invalid --timeout '$timeout'."; return 1 ;; esac
+    case "$poll" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll'."; return 1 ;; esac
+    [ "$poll" -ge 1 ] || { plak_ui_error "Invalid --poll '$poll'."; return 1; }
+    [ -n "$subdomain" ] || { plak_ui_error "Usage: plak sandbox create <subdomain> [--email EMAIL] [--plugin NAME] [--duration 24h|3d|7d|14d|30d]"; return 1; }
+    plak_sandbox_validate_subdomain "$subdomain" || return 1
+    if [ -n "$key_opt" ] && [ "${#key_opt}" -gt 120 ]; then
+        plak_ui_error "Invalid --idempotency-key: maximum 120 characters."
+        return 1
+    fi
+
+    local hours=24
+    [ -n "$duration_raw" ] && { hours=$(plak_sandbox_parse_duration "$duration_raw") || return 1; }
+
+    local plugins_json
+    plugins_json=$(plak_sandbox_plugins_json ${plugins[@]+"${plugins[@]}"})
+
+    local connected=0
+    if [ "$offline" -eq 0 ]; then
+        if plak_sandbox_connected; then
+            connected=1
+        fi
+    fi
+
+    if [ "$connected" -eq 1 ]; then
+        if ! plak_sandbox_has_scope sandboxes:write; then
+            plak_sandbox_scope_error sandboxes:write
+            [ "$hours" -eq 24 ] && plak_ui_error "For a 24h sandbox without panel access, re-run with --offline."
+            return 1
+        fi
+        plak_sandbox_create_panel "$subdomain" "$email" "$hours" "$plugins_json" \
+            "$key_opt" "$timeout" "$poll" "$json"
+        return
+    fi
+
+    if [ "$hours" -ne 24 ]; then
+        plak_ui_error "Extended durations require a connected panel. Run 'plak connect' or use '--duration 24h'."
+        return 1
+    fi
+    plak_sandbox_create_direct "$subdomain" "$email" "$plugins_json" "$key_opt" "$timeout" "$json"
+}
+
+# --- list -------------------------------------------------------------------
+
+plak_sandbox_render_list() {
+    local local_file="$1" pages_file="$2" json="$3" panel_active="$4"
+    PLAK_LOCAL_FILE="$local_file" PLAK_PAGES_FILE="$pages_file" PLAK_JSON="$json" \
+    PLAK_PANEL_ACTIVE="$panel_active" PLAK_PANEL_URL="${SANDBOX_PANEL_URL:-}" \
+    python3 -c '
+import datetime, json, os
+
+def parse_dt(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
+
 now = datetime.datetime.now(datetime.timezone.utc)
-items = []
-for rec in (doc.get("sites") or {}).values():
-    if not isinstance(rec, dict):
-        continue
-    expires = rec.get("expires_at")
-    expired = False
-    if expires:
-        try:
-            dt = datetime.datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
-            if dt.tzinfo is None: dt = dt.replace(tzinfo=datetime.timezone.utc)
-            expired = dt < now
-        except Exception:
-            pass
-    items.append({
+
+def is_expired(rec):
+    if rec.get("status") == "expired":
+        return True
+    expires = parse_dt(rec.get("expires_at"))
+    return bool(expires and expires < now)
+
+def status_of(rec):
+    status = rec.get("status")
+    if is_expired(rec) and status in (None, "", "active"):
+        return "expired"
+    return status or "active"
+
+def duration_text(hours):
+    if not isinstance(hours, int) or hours <= 0:
+        return "-"
+    if hours == 24:
+        return "24h"
+    if hours % 24 == 0:
+        return "%dd" % (hours // 24)
+    return "%dh" % hours
+
+def item(rec, source):
+    synced_at = rec.get("synced_at") or rec.get("last_synced_at")
+    origin = rec.get("origin") or rec.get("created_via") or ("cli" if source == "cli" else "panel")
+    panel = None
+    if source == "panel" or rec.get("panel_url") or rec.get("panel_id") or rec.get("panel_user_id") or synced_at:
+        panel = {
+            "url": rec.get("panel_url") or os.environ.get("PLAK_PANEL_URL") or None,
+            "id": rec.get("panel_id") or rec.get("id"),
+            "user_id": rec.get("panel_user_id"),
+            "synced_at": synced_at,
+        }
+    pending_sync = bool(source == "cli" and origin in ("cli", "import") and not synced_at)
+    return {
         "uuid": rec.get("uuid"),
+        "id": rec.get("panel_id") or rec.get("id"),
         "subdomain": rec.get("subdomain"),
         "domain": rec.get("domain"),
         "url": rec.get("url"),
         "public_url": rec.get("public_url"),
-        "expires_at": expires,
+        "status": status_of(rec),
+        "plugins": rec.get("plugins") or [],
+        "duration_hours": rec.get("duration_hours"),
+        "expires_at": rec.get("expires_at"),
         "created_at": rec.get("created_at"),
-        "expired": expired,
-    })
-items.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+        "updated_at": rec.get("updated_at"),
+        "expired": is_expired(rec),
+        "source": source,
+        "origin": origin,
+        "via": rec.get("via") or ("panel" if source == "panel" else "direct"),
+        "synced_at": synced_at,
+        "pending_sync": pending_sync,
+        "panel": panel,
+        "error_code": rec.get("error_code"),
+        "error_message": rec.get("error_message"),
+    }
+
+def load_local():
+    path = os.environ.get("PLAK_LOCAL_FILE") or ""
+    if not path or not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            items = json.load(fh)
+    except Exception:
+        return []
+    return items if isinstance(items, list) else []
+
+def load_panel():
+    path = os.environ.get("PLAK_PAGES_FILE") or ""
+    if not path or not os.path.exists(path):
+        return []
+    items = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                doc = json.loads(line)
+            except Exception:
+                continue
+            data = doc.get("data") if isinstance(doc, dict) else None
+            if isinstance(data, list):
+                items.extend(value for value in data if isinstance(value, dict))
+    return items
+
+by_uuid = {}
+for rec in load_local():
+    if not isinstance(rec, dict):
+        continue
+    value = item(rec, "cli")
+    key = value.get("uuid") or value.get("subdomain")
+    if key:
+        by_uuid[key] = value
+
+panel_only = []
+for rec in load_panel():
+    uuid = rec.get("uuid")
+    key = uuid or rec.get("subdomain")
+    if key and key in by_uuid:
+        value = by_uuid[key]
+        for field in ("domain", "url", "public_url", "status", "plugins",
+                      "duration_hours", "expires_at", "created_at"):
+            if rec.get(field) is not None:
+                value[field] = rec[field]
+        value["status"] = status_of(rec)
+        value["expired"] = is_expired(rec)
+        value["id"] = rec.get("id")
+        value["pending_sync"] = False
+        value["synced_at"] = rec.get("last_synced_at") or value.get("synced_at")
+        value["panel"] = {
+            "url": os.environ.get("PLAK_PANEL_URL") or (value.get("panel") or {}).get("url"),
+            "id": rec.get("id"),
+            "user_id": (value.get("panel") or {}).get("user_id"),
+            "synced_at": value["synced_at"],
+        }
+    else:
+        panel_only.append(item(rec, "panel"))
+
+items = list(by_uuid.values()) + panel_only
+items.sort(key=lambda value: value.get("created_at") or "", reverse=True)
+
 if os.environ.get("PLAK_JSON") == "1":
     print(json.dumps({"data": items}, sort_keys=True))
 else:
     if not items:
-        print("No sandbox sites recorded on this machine.")
-    else:
-        print("%-30s %-32s %-8s %s" % ("SUBDOMAIN", "DOMAIN", "STATUS", "EXPIRES"))
-        for item in items:
-            print("%-30s %-32s %-8s %s" % (
-                (item.get("subdomain") or "-")[:30], (item.get("domain") or "-")[:32],
-                "expired" if item.get("expired") else "active", item.get("expires_at") or "-"))
+        print("No sandboxes.")
+        raise SystemExit(0)
+    print("%-30s %-32s %-10s %-8s %-8s %s" % (
+        "SUBDOMAIN", "DOMAIN", "STATUS", "SOURCE", "DURATION", "EXPIRES"))
+    pending = []
+    for value in items:
+        print("%-30s %-32s %-10s %-8s %-8s %s" % (
+            str(value.get("subdomain") or "-")[:30],
+            str(value.get("domain") or "-")[:32],
+            str(value.get("status") or "-")[:10],
+            str(value.get("source") or "-")[:8],
+            duration_text(value.get("duration_hours")),
+            value.get("expires_at") or "-",
+        ))
+        if value.get("pending_sync"):
+            pending.append(str(value.get("subdomain") or value.get("uuid") or "?"))
+    if pending:
+        print("Pending sync: %s. Run '\''plak sandbox sync'\''." % ", ".join(pending))
+'
+}
+
+plak_sandbox_list() {
+    local json=0 local_only=0
+    for a in "$@"; do
+        case "$a" in
+            --json) json=1 ;;
+            --local) local_only=1 ;;
+            -*) plak_ui_error "Unknown flag: $a"; return 1 ;;
+        esac
+    done
+    local local_file pages_file="" panel_active=0
+    local_file=$(mktemp) || return 1
+    if ! plak_sandbox_state list > "$local_file" 2>/dev/null; then
+        rm -f "$local_file"
+        plak_ui_error "Cannot read the local sandbox state."
+        return 1
+    fi
+
+    if [ "$local_only" -eq 0 ] && plak_sandbox_connected; then
+        if ! plak_sandbox_has_scope sandboxes:read; then
+            plak_sandbox_scope_error sandboxes:read
+            plak_ui_error "Showing local sandboxes only." >&2
+        else
+            pages_file=$(mktemp) || { rm -f "$local_file"; return 1; }
+            if plak_sandbox_panel_fetch_pages "$pages_file"; then
+                panel_active=1
+            else
+                : > "$pages_file"
+                plak_ui_error "Showing local sandboxes only." >&2
+            fi
+        fi
+    fi
+
+    plak_sandbox_render_list "$local_file" "$pages_file" "$json" "$panel_active"
+    local rc=$?
+    rm -f "$local_file"
+    [ -n "$pages_file" ] && rm -f "$pages_file"
+    return "$rc"
+}
+
+# --- show / open ------------------------------------------------------------
+
+plak_sandbox_resolve() {
+    local selector="$1"
+    SANDBOX_RESOLVED_REC=""
+    SANDBOX_RESOLVED_SOURCE=""
+    SANDBOX_RESOLVE_ERROR=0
+    local rec
+    rec=$(plak_sandbox_record "$selector")
+    if [ -n "$rec" ]; then
+        SANDBOX_RESOLVED_REC="$rec"
+        SANDBOX_RESOLVED_SOURCE="local"
+        return 0
+    fi
+    if plak_sandbox_connected; then
+        if ! plak_sandbox_has_scope sandboxes:read; then
+            plak_sandbox_scope_error sandboxes:read
+            SANDBOX_RESOLVE_ERROR=1
+            return 1
+        fi
+        if plak_sandbox_panel_find "$selector"; then
+            SANDBOX_RESOLVED_REC="$SANDBOX_PANEL_RECORD"
+            SANDBOX_RESOLVED_SOURCE="panel"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+plak_sandbox_show_json() {
+    local body="$1" rec="$2" source="$3" secrets="$4"
+    PLAK_BODY="$body" PLAK_REC="$rec" PLAK_SOURCE="$source" PLAK_SECRETS="$secrets" python3 -c '
+import json, os
+secret_mode = os.environ.get("PLAK_SECRETS") == "1"
+try:
+    doc = json.loads(os.environ.get("PLAK_BODY") or "{}")
+except Exception:
+    doc = {}
+if not isinstance(doc, dict) or "site" not in doc:
+    try:
+        rec = json.loads(os.environ.get("PLAK_REC") or "{}")
+    except Exception:
+        rec = {}
+    doc = {"site": rec}
+if not secret_mode:
+    doc.pop("credentials", None)
+doc["source"] = os.environ.get("PLAK_SOURCE") or "local"
+print(json.dumps(doc, sort_keys=True))
 '
 }
 
 plak_sandbox_show() {
-    local selector="" secrets=0 json=0 timeout=30
+    local selector="" secrets=0 json=0 refresh=0 timeout=30
     while [ $# -gt 0 ]; do
-        case "$1" in --secrets) secrets=1; shift 1 ;; --json) json=1; shift 1 ;; --timeout) timeout="$2"; shift 2 ;; -*) plak_ui_error "Unknown flag: $1"; return 1 ;; *) selector="$1"; shift 1 ;; esac
+        case "$1" in
+            --secrets) secrets=1; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --refresh) refresh=1; shift 1 ;;
+            --timeout) timeout="$2"; shift 2 ;;
+            -*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *) selector="$1"; shift 1 ;;
+        esac
     done
     case "$timeout" in ''|*[!0-9]*) plak_ui_error "Invalid --timeout '$timeout'."; return 1 ;; esac
-    [ -n "$selector" ] || { plak_ui_error "Usage: plak sandbox show <subdomain|uuid> [--secrets] [--json]"; return 1; }
-    local rec uuid base
-    rec=$(plak_sandbox_record "$selector")
-    if [ -n "$rec" ]; then uuid=$(plak_connect_json_get "$rec" "uuid"); else
-        case "$selector" in *[!a-zA-Z0-9]*) plak_ui_error "No local sandbox record for '$selector'; import its /s/<uuid> URL first."; return 1 ;; esac
-        uuid="$selector"
+    [ -n "$selector" ] || { plak_ui_error "Usage: plak sandbox show <subdomain|uuid> [--secrets] [--refresh] [--json]"; return 1; }
+
+    local rec source
+    if plak_sandbox_resolve "$selector"; then
+        rec="$SANDBOX_RESOLVED_REC"
+        source="$SANDBOX_RESOLVED_SOURCE"
+    else
+        [ "${SANDBOX_RESOLVE_ERROR:-0}" -eq 0 ] || return 1
+        case "$selector" in
+            *[!a-zA-Z0-9]*) plak_ui_error "No local sandbox record for '$selector'; import its /s/<uuid> URL first."; return 1 ;;
+        esac
+        if [ "${#selector}" -lt 20 ]; then
+            plak_ui_error "No local sandbox record for '$selector'; import its /s/<uuid> URL first."
+            return 1
+        fi
+        rec=$(printf '{"uuid":"%s"}' "$selector")
+        source="public"
     fi
-    [ -n "$uuid" ] || { plak_ui_error "No local sandbox record for '$selector'."; return 1; }
-    base=$(plak_sandbox_base) || return 1
-    plak_sandbox_get "$base/api/v1/public/sites/$uuid" "$timeout" || return 1
-    local body="$PLAK_SVC_BODY"
+
+    local panel_id uuid status
+    panel_id=$(plak_connect_json_get "$rec" "panel_id")
+    [ -n "$panel_id" ] || panel_id=$(plak_connect_json_get "$rec" "id")
+    uuid=$(plak_connect_json_get "$rec" "uuid")
+    [ -n "$uuid" ] || uuid="$selector"
+
+    if [ "$refresh" -eq 1 ] && [ -n "$panel_id" ] && plak_sandbox_connected; then
+        local rec_panel
+        rec_panel=$(plak_connect_json_get "$rec" "panel_url")
+        if [ -n "$rec_panel" ] && [ "$rec_panel" != "$SANDBOX_PANEL_URL" ]; then
+            plak_ui_error "This sandbox is linked to another panel ($rec_panel). Reconnect to that panel before refreshing."
+            return 1
+        fi
+        if ! plak_sandbox_has_scope sandboxes:read; then
+            plak_sandbox_scope_error sandboxes:read
+            return 1
+        fi
+        if plak_sandbox_panel_call GET "/api/v1/sandboxes/$panel_id?refresh=1" "" "" 0; then
+            rec=$(plak_connect_json_get "$SANDBOX_PANEL_BODY" "data")
+            source="panel"
+            if [ -n "$rec" ]; then
+                local sub domain url public_url expires created duration plugins_out origin via sandbox_url
+                sub=$(plak_connect_json_get "$rec" "subdomain")
+                domain=$(plak_connect_json_get "$rec" "domain")
+                url=$(plak_connect_json_get "$rec" "url")
+                public_url=$(plak_connect_json_get "$rec" "public_url")
+                expires=$(plak_connect_json_get "$rec" "expires_at")
+                created=$(plak_connect_json_get "$rec" "created_at")
+                duration=$(plak_connect_json_get "$rec" "duration_hours")
+                plugins_out=$(plak_connect_json_get "$rec" "plugins")
+                status=$(plak_connect_json_get "$rec" "status")
+                origin=$(plak_connect_json_get "$rec" "created_via")
+                [ -n "$origin" ] || origin="cli"
+                via="panel"
+                sandbox_url=$(plak_connect_json_get "$(plak_sandbox_record "$selector")" "sandbox_url")
+                [ -n "$sandbox_url" ] || sandbox_url=$(plak_sandbox_base)
+                PLAK_STATUS="$status" PLAK_DURATION="$duration" PLAK_PLUGINS="$plugins_out" \
+                PLAK_ORIGIN="$origin" PLAK_VIA="$via" PLAK_SANDBOX_URL="$sandbox_url" \
+                PLAK_PANEL_URL="$SANDBOX_PANEL_URL" PLAK_PANEL_USER_ID="$SANDBOX_PANEL_USER_ID" \
+                PLAK_PANEL_ID="$panel_id" PLAK_SYNCED_AT="$(plak_sandbox_now)" \
+                    plak_sandbox_store_record "$uuid" "$sub" "$domain" "$url" "$public_url" \
+                    "$expires" "$created" >/dev/null 2>&1 || true
+            fi
+        else
+            return 1
+        fi
+    fi
+
+    status=$(plak_connect_json_get "$rec" "status")
+    local base public_body="" rec_panel_url
+    base=$(plak_connect_json_get "$rec" "sandbox_url")
+    [ -n "$base" ] || base=$(plak_sandbox_base) || return 1
+    if [ "$status" != "creating" ] && [ "$status" != "failed" ]; then
+        if plak_sandbox_try_public "$base" "$uuid" "$timeout"; then
+            public_body="$PLAK_SANDBOX_PUBLIC_BODY"
+        else
+            rec_panel_url=$(plak_connect_json_get "$rec" "panel_url")
+            if [ "$source" = "public" ] || { [ -z "$rec_panel_url" ] && [ -z "$panel_id" ]; }; then
+                plak_sandbox_report_public_error
+                return 1
+            fi
+            plak_ui_error "Public sandbox lookup failed; showing panel metadata." >&2
+        fi
+    fi
+
+    if [ "$secrets" -eq 1 ]; then
+        if [ -z "$public_body" ]; then
+            plak_ui_error "Credentials are only available from a live Sandbox response; retry when the site is active."
+            return 1
+        fi
+        local public_status
+        public_status=$(plak_connect_json_get "$public_body" "site.status")
+        if [ -n "$public_status" ] && [ "$public_status" != "active" ]; then
+            plak_ui_error "Credentials are only shown for active sandboxes (current: $public_status)."
+            return 1
+        fi
+    fi
+
     if [ "$json" -eq 1 ]; then
-        if [ "$secrets" -eq 1 ]; then printf '%s\n' "$body"; else printf '%s' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); d.pop("credentials",None); print(json.dumps(d,sort_keys=True))'; fi
+        if [ -n "$public_body" ]; then
+            plak_sandbox_show_json "$public_body" "$rec" "$source" "$secrets"
+        else
+            plak_sandbox_show_json "{}" "$rec" "$source" "$secrets"
+        fi
         return 0
     fi
-    printf '%s' "$body" | PLAK_SECRETS="$secrets" python3 -c '
-import json, os, sys
-doc = json.load(sys.stdin)
-site = doc.get("site") or doc
-print("Sandbox: %s" % (site.get("domain") or site.get("uuid") or "?"))
-print("Status: %s" % (site.get("status") or "?"))
-if site.get("url"): print("Site: %s" % site["url"])
-if site.get("public_url"): print("Info: %s" % site["public_url"])
-if site.get("expires_at"): print("Expires: %s" % site["expires_at"])
+
+    local site
+    if [ -n "$public_body" ]; then
+        site="$public_body"
+    else
+        site="$rec"
+    fi
+    PLAK_SITE="$site" PLAK_REC="$rec" PLAK_SOURCE="$source" PLAK_SECRETS="$secrets" python3 -c '
+import json, os
+try:
+    doc = json.loads(os.environ.get("PLAK_SITE") or "{}")
+except Exception:
+    doc = {}
+site = doc.get("site") if isinstance(doc.get("site"), dict) else doc
+if not isinstance(site, dict):
+    site = {}
+try:
+    rec = json.loads(os.environ.get("PLAK_REC") or "{}")
+except Exception:
+    rec = {}
+print("Sandbox: %s" % (site.get("domain") or site.get("uuid") or rec.get("subdomain") or "?"))
+print("Status: %s" % (site.get("status") or rec.get("status") or "?"))
+if site.get("url") or rec.get("url"):
+    print("Site: %s" % (site.get("url") or rec.get("url")))
+if site.get("public_url") or rec.get("public_url"):
+    print("Info: %s" % (site.get("public_url") or rec.get("public_url")))
+if site.get("expires_at") or rec.get("expires_at"):
+    print("Expires: %s" % (site.get("expires_at") or rec.get("expires_at")))
+duration = rec.get("duration_hours") or site.get("duration_hours")
+if duration:
+    hours = int(duration)
+    if hours == 24:
+        print("Duration: 24h")
+    elif hours % 24 == 0:
+        print("Duration: %dd" % (hours // 24))
+    else:
+        print("Duration: %dh" % hours)
+source = os.environ.get("PLAK_SOURCE") or "local"
+print("Source: %s" % {"local": "cli", "panel": "panel", "public": "public"}.get(source, source))
 if os.environ.get("PLAK_SECRETS") == "1":
     creds = doc.get("credentials") or {}
     wp = creds.get("wordpress") or {}
@@ -532,31 +1744,58 @@ if os.environ.get("PLAK_SECRETS") == "1":
         print("WordPress: %s / %s" % (wp.get("username") or "?", wp.get("password") or "?"))
     if db.get("name") or db.get("username"):
         print("Database: %s / %s / %s%s" % (db.get("name") or "?", db.get("username") or "?", db.get("password") or "?", (" @ " + db["host"]) if db.get("host") else ""))
-else:
+elif site.get("status") != "creating":
     print("Use --secrets to show WordPress/database credentials.")
-' 2>/dev/null || { printf '%s' "$body" | python3 -m json.tool; }
+'
 }
 
 plak_sandbox_open() {
     local selector="" info=0
     while [ $# -gt 0 ]; do
-        case "$1" in --info) info=1; shift 1 ;; -*) plak_ui_error "Unknown flag: $1"; return 1 ;; *) selector="$1"; shift 1 ;; esac
+        case "$1" in
+            --info) info=1; shift 1 ;;
+            -*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *) selector="$1"; shift 1 ;;
+        esac
     done
     [ -n "$selector" ] || { plak_ui_error "Usage: plak sandbox open <subdomain|uuid> [--info]"; return 1; }
-    local rec url
-    rec=$(plak_sandbox_record "$selector")
-    [ -n "$rec" ] || { plak_ui_error "No local sandbox record for '$selector'."; return 1; }
-    if [ "$info" -eq 1 ]; then url=$(plak_connect_json_get "$rec" "public_url"); else url=$(plak_connect_json_get "$rec" "url"); fi
-    [ -n "$url" ] || { plak_ui_error "The local record has no URL."; return 1; }
-    if plak_connect_open_url "$url"; then echo "Opened $url"; else echo "$url"; fi
+    if ! plak_sandbox_resolve "$selector"; then
+        [ "${SANDBOX_RESOLVE_ERROR:-0}" -eq 0 ] || return 1
+        plak_ui_error "No local or panel sandbox record for '$selector'."
+        return 1
+    fi
+    local rec="$SANDBOX_RESOLVED_REC" url
+    if [ "$info" -eq 1 ]; then
+        url=$(plak_connect_json_get "$rec" "public_url")
+    else
+        url=$(plak_connect_json_get "$rec" "url")
+    fi
+    [ -n "$url" ] || { plak_ui_error "The sandbox record has no URL."; return 1; }
+    if plak_connect_open_url "$url"; then
+        echo "Opened $url"
+    else
+        echo "$url"
+    fi
 }
 
+# --- import / sync ----------------------------------------------------------
+
 plak_sandbox_import() {
-    local input="" json=0 timeout=30 base uuid
+    local input="" json=0 sync=0 timeout=30 base uuid
     while [ $# -gt 0 ]; do
-        case "$1" in --json) json=1; shift 1 ;; --timeout) timeout="$2"; shift 2 ;; -*) plak_ui_error "Unknown flag: $1"; return 1 ;; *) input="$1"; shift 1 ;; esac
+        case "$1" in
+            --json) json=1; shift 1 ;;
+            --sync) sync=1; shift 1 ;;
+            --timeout) timeout="$2"; shift 2 ;;
+            -*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *) input="$1"; shift 1 ;;
+        esac
     done
     [ -n "$input" ] || { plak_ui_error "Usage: plak sandbox import https://sandbox.plak.io/s/<uuid>"; return 1; }
+    if [ "$json" -eq 1 ] && [ "$sync" -eq 1 ]; then
+        plak_ui_error "--sync cannot be combined with --json."
+        return 1
+    fi
     uuid=$(PLAK_URL="$input" python3 -c '
 import os, re, urllib.parse
 p = urllib.parse.urlparse(os.environ["PLAK_URL"])
@@ -566,23 +1805,215 @@ print(m.group(1) if m else "")
     [ -n "$uuid" ] || { plak_ui_error "Invalid sandbox URL: expected .../s/<uuid>."; return 1; }
     base=$(plak_sandbox_base) || return 1
     plak_sandbox_get "$base/api/v1/public/sites/$uuid" "$timeout" || return 1
-    local body="$PLAK_SVC_BODY" subdomain domain url public_url expires created
+    local body="$PLAK_SVC_BODY" subdomain domain url public_url expires created duration status
     subdomain=$(plak_connect_json_get "$body" "site.subdomain")
     domain=$(plak_connect_json_get "$body" "site.domain")
     url=$(plak_connect_json_get "$body" "site.url")
     public_url=$(plak_connect_json_get "$body" "site.public_url")
     expires=$(plak_connect_json_get "$body" "site.expires_at")
     created=$(plak_connect_json_get "$body" "site.created_at")
-    plak_sandbox_store_record "$uuid" "$subdomain" "$domain" "$url" "$public_url" "$expires" "$created" || return 1
+    duration=$(plak_connect_json_get "$body" "site.duration_hours")
+    status=$(plak_connect_json_get "$body" "site.status")
+    [ -n "$duration" ] || duration=24
+    [ -n "$status" ] || status=active
+    PLAK_STATUS="$status" PLAK_DURATION="$duration" PLAK_PLUGINS="" \
+    PLAK_ORIGIN=import PLAK_VIA=direct PLAK_SANDBOX_URL="$base" PLAK_SYNCED_AT="" \
+        plak_sandbox_store_record "$uuid" "$subdomain" "$domain" "$url" "$public_url" \
+        "$expires" "$created" || return 1
+
     if [ "$json" -eq 1 ]; then
         printf '%s' "$body" | python3 -c '
 import json, sys
 doc = json.load(sys.stdin)
 print(json.dumps({"imported": True, "site": doc.get("site") or {}}, sort_keys=True))
 '
-    else
-        echo "Imported sandbox ${domain:-$uuid}."
+        return 0
     fi
+
+    echo "Imported sandbox ${domain:-$uuid}."
+    if plak_sandbox_connected; then
+        if [ "$sync" -eq 1 ]; then
+            plak_sandbox_sync --only "$uuid"
+            return
+        fi
+        echo "Run 'plak sandbox sync' to link it to your panel account."
+    elif [ "$sync" -eq 1 ]; then
+        plak_ui_error "Imported locally, but --sync needs a connected panel. Run 'plak connect' and then 'plak sandbox sync'."
+        return 1
+    fi
+}
+
+plak_sandbox_sync_record() {
+    local rec="$1" dry_run="$2" results_file="$3"
+    local uuid subdomain domain panel_url panel_user action="imported" message=""
+    uuid=$(plak_connect_json_get "$rec" "uuid")
+    subdomain=$(plak_connect_json_get "$rec" "subdomain")
+    domain=$(plak_connect_json_get "$rec" "domain")
+    panel_url=$(plak_connect_json_get "$rec" "panel_url")
+    panel_user=$(plak_connect_json_get "$rec" "panel_user_id")
+
+    local result
+    if [ -n "$panel_url" ] && [ "$panel_url" != "$SANDBOX_PANEL_URL" ]; then
+        action="skipped"
+        message="belongs to panel $panel_url"
+    elif [ -n "$panel_user" ] && [ -n "$SANDBOX_PANEL_USER_ID" ] && [ "$panel_user" != "$SANDBOX_PANEL_USER_ID" ]; then
+        action="skipped"
+        message="belongs to panel user $panel_user"
+    elif [ "$dry_run" -eq 1 ]; then
+        action="would_import"
+    else
+        local body="{\"uuid\":\"$uuid\"}"
+        if ! plak_sandbox_panel_call POST "/api/v1/sandboxes/import" "$body" "" 1; then
+            case "${PLAK_HTTP_STATUS:-}" in
+                404)
+                    plak_sandbox_state mark-expired "$uuid" >/dev/null 2>&1 || true
+                    action="expired"
+                    message="Sandbox no longer exists"
+                    ;;
+                409)
+                    action="conflict"
+                    message=$(plak_sandbox_error_body "$PLAK_HTTP_BODY")
+                    ;;
+                401)
+                    action="failed"
+                    message="token invalid, revoked or expired; run plak connect"
+                    ;;
+                403)
+                    plak_sandbox_scope_error sandboxes:write
+                    action="failed"
+                    message="missing sandboxes:write"
+                    ;;
+                *)
+                    action="failed"
+                    if [ "${PLAK_HTTP_CURL_EXIT:-0}" -ne 0 ]; then
+                        message="panel unreachable"
+                    else
+                        message=$(plak_sandbox_error_body "$PLAK_HTTP_BODY")
+                    fi
+                    ;;
+            esac
+        else
+            local data sub domain_out url public_url status duration plugins_out expires created panel_id
+            data=$(plak_connect_json_get "$SANDBOX_PANEL_BODY" "data")
+            sub=$(plak_connect_json_get "$data" "subdomain")
+            domain_out=$(plak_connect_json_get "$data" "domain")
+            url=$(plak_connect_json_get "$data" "url")
+            public_url=$(plak_connect_json_get "$data" "public_url")
+            status=$(plak_connect_json_get "$data" "status")
+            duration=$(plak_connect_json_get "$data" "duration_hours")
+            plugins_out=$(plak_connect_json_get "$data" "plugins")
+            expires=$(plak_connect_json_get "$data" "expires_at")
+            created=$(plak_connect_json_get "$data" "created_at")
+            panel_id=$(plak_connect_json_get "$data" "id")
+            local sandbox_url origin via
+            origin=$(plak_connect_json_get "$rec" "origin")
+            [ -n "$origin" ] || origin="cli"
+            via="panel"
+            sandbox_url=$(plak_connect_json_get "$rec" "sandbox_url")
+            [ -n "$sandbox_url" ] || sandbox_url=$(plak_sandbox_base)
+            PLAK_STATUS="$status" PLAK_DURATION="$duration" PLAK_PLUGINS="$plugins_out" \
+            PLAK_ORIGIN="$origin" PLAK_VIA="$via" PLAK_SANDBOX_URL="$sandbox_url" \
+            PLAK_PANEL_URL="$SANDBOX_PANEL_URL" PLAK_PANEL_USER_ID="$SANDBOX_PANEL_USER_ID" \
+            PLAK_PANEL_ID="$panel_id" PLAK_SYNCED_AT="$(plak_sandbox_now)" \
+                plak_sandbox_store_record "$uuid" "$sub" "$domain_out" "$url" "$public_url" \
+                "$expires" "$created" >/dev/null 2>&1 || true
+            subdomain="$sub"
+            domain="$domain_out"
+        fi
+    fi
+
+    result=$(PLAK_UUID="$uuid" PLAK_SUBDOMAIN="$subdomain" PLAK_DOMAIN="$domain" \
+        PLAK_ACTION="$action" PLAK_MESSAGE="$message" python3 -c '
+import json, os
+print(json.dumps({
+    "uuid": os.environ.get("PLAK_UUID"),
+    "subdomain": os.environ.get("PLAK_SUBDOMAIN") or None,
+    "domain": os.environ.get("PLAK_DOMAIN") or None,
+    "action": os.environ.get("PLAK_ACTION"),
+    "message": os.environ.get("PLAK_MESSAGE") or None,
+}, sort_keys=True))
+')
+    printf '%s\n' "$result" >> "$results_file"
+    case "$action" in
+        failed|conflict) return 1 ;;
+    esac
+    return 0
+}
+
+plak_sandbox_sync() {
+    local dry_run=0 json=0 only=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run) dry_run=1; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --only) only="$2"; shift 2 ;;
+            -*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *) plak_ui_error "Unknown argument: $1"; return 1 ;;
+        esac
+    done
+    if ! plak_sandbox_connected; then
+        plak_ui_error "Not connected. Run 'plak connect' before syncing sandboxes."
+        return 1
+    fi
+    if ! plak_sandbox_has_scope sandboxes:write; then
+        plak_sandbox_scope_error sandboxes:write
+        return 1
+    fi
+
+    local records_file results_file rc=0 line rec uuid
+    records_file=$(mktemp) || return 1
+    results_file=$(mktemp) || { rm -f "$records_file"; return 1; }
+    if ! plak_sandbox_state unsynced > "$records_file" 2>/dev/null; then
+        rm -f "$records_file" "$results_file"
+        plak_ui_error "Cannot read the local sandbox state."
+        return 1
+    fi
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        uuid=$(plak_connect_json_get "$line" "uuid")
+        [ -n "$only" ] && [ "$uuid" != "$only" ] && continue
+        plak_sandbox_sync_record "$line" "$dry_run" "$results_file" || rc=1
+    done < "$records_file"
+    rm -f "$records_file"
+
+    PLAK_RESULTS="$results_file" PLAK_JSON="$json" PLAK_DRY="$dry_run" python3 -c '
+import json, os, sys
+path = os.environ["PLAK_RESULTS"]
+items = []
+with open(path, encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if line:
+            items.append(json.loads(line))
+if os.environ.get("PLAK_JSON") == "1":
+    print(json.dumps({"data": items, "dry_run": os.environ.get("PLAK_DRY") == "1"}, sort_keys=True))
+else:
+    if not items:
+        print("Nothing to sync.")
+    else:
+        for item in items:
+            label = item.get("domain") or item.get("subdomain") or item.get("uuid") or "?"
+            action = item.get("action")
+            message = item.get("message")
+            if action == "imported":
+                print("%s: linked to the panel." % label)
+            elif action == "would_import":
+                print("%s: would be linked to the panel." % label)
+            elif action == "expired":
+                print("%s: sandbox no longer exists; marked expired." % label)
+            elif action == "skipped":
+                print("%s: skipped (%s)." % (label, message or "not this account"))
+            else:
+                print("%s: %s%s" % (label, action, (": " + message) if message else ""))
+    failed = [item for item in items if item.get("action") in ("failed", "conflict")]
+    if failed:
+        print("Some sandboxes could not be synced.", file=sys.stderr)
+'
+    local render_rc=$?
+    rm -f "$results_file"
+    [ "$render_rc" -ne 0 ] && return "$render_rc"
+    return "$rc"
 }
 
 plak_sandbox() {
@@ -590,7 +2021,7 @@ plak_sandbox() {
     local action="${1:-help}"
     case "$action" in
         help|--help|-h) plak_sandbox_help; return 0 ;;
-        create|list|show|open|import)
+        create|list|show|open|import|sync)
             shift
             "plak_sandbox_$action" "$@"
             ;;

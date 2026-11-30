@@ -242,8 +242,10 @@ plak sandbox create demo
 Panel, Lookup and Sandbox are optional cloud commands: `plak panel` works with
 your connected panel account, `plak lookup` uses the public
 `lookup.plak.io` API (no account), and `plak sandbox` creates disposable sites
-through `sandbox.plak.io` (no account, no delete; see
-[`docs/lookup.md`](docs/lookup.md) and [`docs/sandbox.md`](docs/sandbox.md)).
+through `sandbox.plak.io`. A 24h sandbox needs no account; when connected, the
+sandbox is linked to the panel and can use extended durations and `sync` (no
+delete; see [`docs/lookup.md`](docs/lookup.md) and
+[`docs/sandbox.md`](docs/sandbox.md)).
 
 The local site dashboard is served at `https://plak.localhost` after install.
 Each site has a linkable detail view at `https://plak.localhost/#/site/<name>`

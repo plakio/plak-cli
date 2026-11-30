@@ -83,7 +83,7 @@ Commands:
   disconnect  Forget the local panel credential
   panel       List your own panel sites and servers (read-only)
   lookup      WHOIS, DNS, email security, zones and audits
-  sandbox     Create and inspect disposable sandbox sites
+  sandbox     Create, inspect and sync disposable sandbox sites
   add         Create a WordPress or static local site
   edit        Open the local HTML editor for a static site
   import      Create a local site from a backup ZIP or TAR
@@ -210,7 +210,7 @@ HELP
             if declare -F plak_sandbox_help >/dev/null 2>&1; then
                 plak_sandbox_help
             else
-                echo "Usage: plak sandbox <create|list|show|open|import>"
+                echo "Usage: plak sandbox <create|list|show|open|import|sync>"
             fi
             ;;
         install)

@@ -196,11 +196,17 @@ if isinstance(scopes, list):
 }
 
 # GET/POST JSON contra la API sin seguir redirecciones.
-# Uso: plak_connect_http METHOD URL [BODY] [BEARER] [CF_TOKEN]
+# Uso: plak_connect_http METHOD URL [BODY] [BEARER] [CF_TOKEN] [HEADER...]
+# Los HEADER extra permiten, por ejemplo, Idempotency-Key sin duplicar curl.
 # Exporta: PLAK_HTTP_STATUS, PLAK_HTTP_BODY, PLAK_HTTP_RETRY_AFTER.
 plak_connect_http() {
     local method="$1" url="$2" body="${3:-}" bearer="${4:-}" cf_token="${5:-}"
     local headers_file body_file code
+    local -a extra_headers=()
+    if [ "$#" -gt 5 ]; then
+        shift 5
+        extra_headers=("$@")
+    fi
     PLAK_HTTP_CURL_EXIT=0
     PLAK_HTTP_STATUS=""
     PLAK_HTTP_BODY=""
@@ -212,6 +218,10 @@ plak_connect_http() {
     [ -n "$body" ] && args+=(-H 'Content-Type: application/json' --data "$body")
     [ -n "$bearer" ] && args+=(-H "Authorization: Bearer $bearer")
     [ -n "$cf_token" ] && args+=(-H "CF-Access-Token: $cf_token")
+    local header
+    for header in ${extra_headers[@]+"${extra_headers[@]}"}; do
+        args+=(-H "$header")
+    done
     code=$(curl "${args[@]}" "$url" 2>/dev/null)
     PLAK_HTTP_CURL_EXIT=$?
     [ "$PLAK_HTTP_CURL_EXIT" -eq 0 ] || code="000"
