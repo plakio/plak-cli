@@ -88,9 +88,10 @@ plak version
 plak status
 ```
 
-`plak version` must report `0.4.90` or newer. That version is required for
-`plak connect --billing` and the server purchase flow. If it is older, run
-`plak upgrade` or repeat the installer before continuing.
+`plak version` must report `0.4.101` or newer. That version is required for
+`plak connect --billing`, shared-account discovery and the server purchase
+flow. If it is older, run `plak upgrade` or repeat the installer before
+continuing.
 
 `plak status` must show `found` for gum, frankenphp, mariadb, mailpit and wp.
 For machine-readable output use `plak status --json`.

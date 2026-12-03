@@ -85,7 +85,7 @@ plak version
 plak status
 ```
 
-`plak version` must report `0.4.78` or newer. `plak status` must show `found`
+`plak version` must report `0.4.101` or newer. `plak status` must show `found`
 for gum, frankenphp, mariadb, mailpit and wp. For machine-readable output use
 `plak status --json`.
 
@@ -96,6 +96,17 @@ plak install --yes
 ```
 
 Then check `plak status` again. Stop if the stack is still not ready.
+
+If the user also wants panel resources, connect with `plak connect` and discover
+the personal and shared accounts with `plak panel accounts --json`. Use the
+returned id with `--account ID`; never guess it. Shared purchases and linking
+follow the panel onboarding at `https://plak.io/agent-setup/prompt.md`.
+
+Install the matching Plak agent skill so future sessions use this CLI version:
+
+```bash
+plak skill install <codex|claude-code|opencode|hermes|pi|global>
+```
 
 ## 4. Create the WordPress site
 
