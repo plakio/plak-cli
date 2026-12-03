@@ -197,6 +197,18 @@ plak panel sites --all --json
 plak panel servers --all --json
 ```
 
+The default is the personal workspace. Discover the available personal and
+shared accounts first; use the returned id with `--account ID` and never guess
+it. The same account id must be kept for the inventory, name resolution and
+purchase status. A `403`, `404` or unsupported shared route is final: do not
+retry without `--account` or with another id.
+
+```bash
+plak panel accounts --json
+plak panel sites --account ID --all --json
+plak panel servers --account ID --all --json
+```
+
 Summarize the number of sites and servers, their names/domains, and the
 servers' regions or status if present. Do not print tokens or secrets.
 
@@ -208,7 +220,8 @@ Do not run `plak panel create-*`, `delete-*`, `restart-*`, `buy-server`,
 `link`, `pull` or `push` unless the user explicitly asks. Those commands can
 create purchase requests or change production resources. `offers`,
 `purchase-request` and `purchases` are read-only or local and may be used to
-inspect the purchase catalog/status.
+inspect the purchase catalog/status. `create-server` is personal only; shared
+accounts use `offers`/`buy-server`.
 
 ## 8. Ask what comes next
 
@@ -233,15 +246,19 @@ do. Common next steps:
   the required SSH user/path/key details.
 - Buy a server, only when the user explicitly asks:
   ```bash
-  plak panel offers
-  plak panel buy-server --offer ID --region ID --name NAME
+  plak panel offers [--account ID]
+  plak panel buy-server --offer ID --region ID --name NAME [--account ID]
   ```
-  The CLI creates a purchase request and prints the internal approval URL.
-  Give it to the account holder; they approve and pay in the browser. Never
-  approve or pay for them, never open or complete a Polar checkout with agent
-  credentials, never ask for card data, and never treat `--yes` as financial
-  approval. Check with `plak panel purchase-request <id>` or
-  `plak panel purchases`. If the status is `manual_review` or
+  In the personal workspace the CLI creates a purchase request and prints the
+  internal approval URL; give it to the account holder, who approves and pays
+  in the browser. In a shared account the invited member requests and the
+  organization owner approves/pays in the panel; the CLI may receive only the
+  request id and `detail_url` only with `requests.viewOwn`. Never invent an
+  approval URL for a member. Never approve or pay for the owner, never open or
+  complete a Polar checkout with agent credentials, never ask for card data,
+  and never treat `--yes` as financial approval. Check with
+  `plak panel purchase-request <id> [--account ID]` or
+  `plak panel purchases [--account ID]`. If the status is `manual_review` or
   `provisioning_unknown`, stop and check the panel/support; never create
   another purchase. Use `--new` only after a terminal `failed`/`cancelled`
   request or an expired `pending_approval`/`approved`/`checkout_open`
@@ -271,9 +288,13 @@ Tell the user:
   and never treat `--yes` as financial approval.
 - Never create a purchase request (`buy-server`) without an explicit request
   from the user. `billing:request` only requests purchases and reads status;
-  it cannot approve or pay.
+  it cannot approve or pay. In a shared account only the owner approves/pays.
 - Never retry a purchase with a new idempotency key. Re-run the same command or
-  use `purchase-request <id>`; never create a second purchase.
+  use `purchase-request <id>`; never create a second purchase. Personal and
+  `--account` idempotency records are separate.
+- Never infer `--account`: use an id returned by `plak panel accounts --json`
+  or given explicitly by the user. A `403`, `404` or unsupported shared route
+  is final; do not retry in another account or the personal workspace.
 - Ask before changing panel, server, DNS, SSH, `/etc/hosts` or shell profile
   state.
 - Never run destructive panel or server commands without an explicit request

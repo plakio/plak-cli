@@ -240,7 +240,9 @@ plak sandbox create demo
 ```
 
 Panel, Lookup and Sandbox are optional cloud commands: `plak panel` works with
-your connected panel account, `plak lookup` uses the public
+your connected panel account (`plak panel accounts` lists personal and shared
+organizations; use `--account ID` for a shared one; see
+[`docs/panel.md`](docs/panel.md)), `plak lookup` uses the public
 `lookup.plak.io` API (no account), and `plak sandbox` creates disposable sites
 through `sandbox.plak.io`. A 24h sandbox needs no account; when connected, the
 sandbox is linked to the panel and can use extended durations and `sync` (no

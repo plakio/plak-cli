@@ -17,7 +17,7 @@ plak_panel_revalidate_link() {
     link_file=$(plak_panel_link_file "$local_site")
     [ -f "$link_file" ] || return 0
 
-    local link panel account site_id site_domain link_remote current_remote sandbox_remote
+    local link panel account account_id site_id site_domain link_remote current_remote sandbox_remote
     link=$(cat "$link_file")
     link_remote=$(plak_connect_json_get "$link" "remote")
     current_remote=$(cat "$SITES_DIR/$local_site.localhost/.remote" 2>/dev/null || true)
@@ -35,6 +35,7 @@ plak_panel_revalidate_link() {
 
     panel=$(plak_connect_json_get "$link" "panel_url")
     account=$(plak_connect_json_get "$link" "account")
+    account_id=$(plak_connect_json_get "$link" "account_id")
     site_id=$(plak_connect_json_get "$link" "site.id")
     site_domain=$(plak_connect_json_get "$link" "site.domain")
 
@@ -54,8 +55,11 @@ plak_panel_revalidate_link() {
         return 1
     fi
 
-    local cf_token="${PLAK_CF_ACCESS_TOKEN:-}"
-    if ! plak_connect_http GET "$panel/api/v1/sites/$site_id" "" "$PLAK_SAVED_TOKEN" "$cf_token"; then
+    local cf_token="${PLAK_CF_ACCESS_TOKEN:-}" site_path="/api/v1/sites/$site_id"
+    if [ -n "$account_id" ]; then
+        site_path="/api/v1/accounts/$account_id/sites/$site_id"
+    fi
+    if ! plak_connect_http GET "$panel$site_path" "" "$PLAK_SAVED_TOKEN" "$cf_token"; then
         plak_ui_error "Panel unreachable while revalidating '$site_domain'. Nothing ran."
         return 1
     fi
@@ -67,6 +71,14 @@ plak_panel_revalidate_link() {
         200) : ;;
         401)
             plak_ui_error "Token invalid, revoked or expired. Run 'plak connect' to reconnect — the linked SSH authorization itself is independent and unchanged."
+            return 1
+            ;;
+        403)
+            if [ -n "$account_id" ]; then
+                plak_ui_error "Access to account #$account_id for '$site_domain' was not granted. Nothing ran; the personal account was not tried."
+            else
+                plak_ui_error "Access to '$site_domain' was not granted. Nothing ran."
+            fi
             return 1
             ;;
         404)

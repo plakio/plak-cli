@@ -1,0 +1,142 @@
+# Explicit panel account context (Cuentas V1).
+#
+# Personal remains the default. `plak panel ... --account <id>` switches every
+# request for that command to /api/v1/accounts/<id>. The account is never
+# inferred from a name, a previous request or a failed personal call: a 403,
+# 404 or unsupported account route stops the command without retrying the
+# personal endpoint.
+
+PLAK_PANEL_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}"
+
+# Parse and remove --account/--account=ID from the command arguments.
+# Sets PLAK_PANEL_ARGS and PLAK_PANEL_ACCOUNT_ID.
+plak_panel_parse_account() {
+    PLAK_PANEL_ACCOUNT_ID=""
+    PLAK_PANEL_ARGS=()
+    local account=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --account)
+                if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                    plak_ui_error "Missing value for --account <id>."
+                    return 1
+                fi
+                account="$2"
+                shift 2
+                ;;
+            --account=*)
+                account="${1#*=}"
+                shift 1
+                ;;
+            *)
+                PLAK_PANEL_ARGS+=("$1")
+                shift 1
+                ;;
+        esac
+    done
+    if [ -n "$account" ]; then
+        case "$account" in
+            *[!0-9]*|0)
+                plak_ui_error "Invalid --account '$account': use the numeric account/organization id from the panel."
+                return 1
+                ;;
+        esac
+        PLAK_PANEL_ACCOUNT_ID="$account"
+    fi
+    return 0
+}
+
+plak_panel_has_account() {
+    [ -n "${PLAK_PANEL_ACCOUNT_ID:-}" ]
+}
+
+# Map a logical CLI path (/sites, /api/v1/sites, ...) to the selected API
+# namespace. Personal keeps the existing /api/v1 contract.
+plak_panel_api_path() {
+    local path="$1"
+    case "$path" in
+        /api/v1/*) path="${path#/api/v1}" ;;
+    esac
+    case "$path" in
+        /*) ;;
+        *) path="/$path" ;;
+    esac
+    if plak_panel_has_account; then
+        printf '/api/v1/accounts/%s%s' "$PLAK_PANEL_ACCOUNT_ID" "$path"
+    else
+        printf '/api/v1%s' "$path"
+    fi
+}
+
+# Map a full panel URL to the selected account namespace. Used by the shared
+# GET helper so name resolution, pagination and status polling keep the same
+# account as the command.
+plak_panel_api_url() {
+    local url="$1"
+    if ! plak_panel_has_account; then
+        printf '%s' "$url"
+        return 0
+    fi
+    case "$url" in
+        "$PLAK_PANEL_URL_OUT"/api/v1/accounts/"$PLAK_PANEL_ACCOUNT_ID"/*)
+            printf '%s' "$url"
+            ;;
+        "$PLAK_PANEL_URL_OUT"/api/v1/*)
+            local suffix="${url#"$PLAK_PANEL_URL_OUT"/api/v1}"
+            printf '%s/api/v1/accounts/%s%s' "$PLAK_PANEL_URL_OUT" "$PLAK_PANEL_ACCOUNT_ID" "$suffix"
+            ;;
+        *)
+            printf '%s' "$url"
+            ;;
+    esac
+}
+
+# Map a write path while keeping error messages based on the logical route.
+plak_panel_api_write_path() {
+    local path="$1"
+    if ! plak_panel_has_account; then
+        printf '%s' "$path"
+        return 0
+    fi
+    case "$path" in
+        "/api/v1/accounts/$PLAK_PANEL_ACCOUNT_ID"/*)
+            printf '%s' "$path"
+            ;;
+        /api/v1/*)
+            printf '/api/v1/accounts/%s%s' "$PLAK_PANEL_ACCOUNT_ID" "${path#/api/v1}"
+            ;;
+        *)
+            printf '%s' "$path"
+            ;;
+    esac
+}
+
+# Commands without a shared-account route fail closed instead of falling back.
+plak_panel_require_personal() {
+    local command="$1"
+    if plak_panel_has_account; then
+        plak_ui_error "$command has no shared /api/v1/accounts/{id} equivalent on this panel."
+        plak_ui_error "It was not retried against the personal account. Use 'plak panel $command' without --account, or use the panel."
+        return 1
+    fi
+    return 0
+}
+
+# Global reads (the account list itself) are not scoped to one account.
+plak_panel_require_global() {
+    local command="$1"
+    if plak_panel_has_account; then
+        plak_ui_error "$command lists every account available to the token and does not accept --account."
+        plak_ui_error "Run it without --account, then pass the selected id to the command that needs it."
+        return 1
+    fi
+    return 0
+}
+
+plak_panel_account_text() {
+    if plak_panel_has_account; then
+        printf 'account #%s' "$PLAK_PANEL_ACCOUNT_ID"
+    else
+        printf 'personal account'
+    fi
+}

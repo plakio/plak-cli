@@ -112,6 +112,7 @@ bash ./tests/php-security.sh
 bash ./tests/snapshots.sh
 bash ./tests/connect.sh
 bash ./tests/panel.sh
+bash ./tests/panel-account.sh
 bash ./tests/panel-link.sh
 bash ./tests/panel-migrate.sh
 bash ./tests/panel-write.sh

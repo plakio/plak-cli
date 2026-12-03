@@ -7,7 +7,10 @@
 plak_panel_wp_help() {
     cat <<'HELP'
 Usage:
-  plak panel <cmd> <site> [options] [--json]
+  plak panel <cmd> <site> [--account ID] [options] [--json]
+
+  --account ID uses /api/v1/accounts/{id}; personal remains the default.
+  A 403/404 or unsupported shared route stops; it never retries another account.
 
   Reads (user:read):
     wp-overview [--refresh]              Version, counts, theme (or reason)

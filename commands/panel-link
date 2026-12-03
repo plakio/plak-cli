@@ -12,13 +12,17 @@
 plak_panel_link_help() {
     cat <<'HELP'
 Usage:
-  plak panel link <panel-site> <local-site> [--system-user USER] [--path PATH]
+  plak panel link <panel-site> <local-site> [--account ID] [--system-user USER] [--path PATH]
                  [--key PRIVATE_KEY | --generate] [--alias NAME] [--yes] [--json]
   plak panel unlink <local-site> [--yes]
   plak panel links [--json]
 
 Link one of your panel sites to a local Plak site for push/pull.
 
+  --account ID   Link a site from /api/v1/accounts/{id}. The id is saved in
+                 .panel-link so push/pull revalidate the same account later.
+                 Shared links authorize the key through the site route, so they
+                 need sites.connection + sshKeys.install but not servers.view.
   <panel-site>   Panel site id or exact domain (see 'plak panel sites').
   <local-site>   Local site name (must exist; create with 'plak add' first).
   --system-user  Remote system user for SSH. Interactive pick from the
@@ -93,6 +97,7 @@ plak_panel_pick_local_key() {
 }
 
 plak_panel_link() {
+    case "${1:-}" in help|--help|-h) plak_panel_link_help; return 0 ;; esac
     local site_sel="" local_site="" system_user="" remote_path="" key_file="" generate=0 alias="" yes=0 json=0
     local positional=()
     while [ $# -gt 0 ]; do
@@ -161,7 +166,13 @@ for item in json.loads(os.environ["PLAK_JSON_DOC"]).get("data", []):
     # missing flag at a time (system user first, then the key).
     if [ ! -t 0 ] || [ "$yes" -eq 1 ]; then
         local missing=() joined
-        [ -z "$system_user" ] && [ "$n_users" -gt 0 ] && missing+=("--system-user <user>")
+        if [ -z "$system_user" ]; then
+            if plak_panel_has_account; then
+                [ "$n_users" -gt 1 ] && missing+=("--system-user <user>")
+            else
+                [ "$n_users" -gt 0 ] && missing+=("--system-user <user>")
+            fi
+        fi
         [ -z "$remote_path" ] && [ "$n_users" -eq 0 ] && missing+=("--path <remote-root>")
         [ -z "$key_file" ] && [ "$generate" -eq 0 ] && missing+=("--key <private-key>|--generate")
         if [ "${#missing[@]}" -gt 0 ]; then
@@ -173,7 +184,11 @@ for item in json.loads(os.environ["PLAK_JSON_DOC"]).get("data", []):
     fi
 
     if [ -z "$system_user" ]; then
-        if [ "$n_users" -eq 0 ]; then
+        if plak_panel_has_account && [ "$n_users" -eq 1 ]; then
+            # The shared connection only lists users linked to this site.
+            system_user=$(PLAK_JSON_DOC="$users_json" python3 -c 'import json,os; print(json.loads(os.environ["PLAK_JSON_DOC"])[0]["name"])')
+            [ "$json" -eq 0 ] && echo "Using the site's only linked system user: $system_user"
+        elif [ "$n_users" -eq 0 ]; then
             system_user=""
             [ "$json" -eq 0 ] && echo "No system users listed: authorizing a server-wide key."
         elif [ -t 0 ] && plak_command_exists gum && [ "$yes" -eq 0 ]; then
@@ -249,7 +264,16 @@ if os.environ.get("PLAK_SU"):
     payload["system_user"] = os.environ["PLAK_SU"]
 print(json.dumps(payload))
 ')
-    if ! plak_connect_http POST "$panel/api/v1/servers/$server_id/ssh-keys" "$auth_body" "$PLAK_SAVED_TOKEN" "$cf_token"; then
+    local auth_path
+    if plak_panel_has_account; then
+        # Site-scoped route: the panel derives the server and never accepts
+        # server_id, so the link does not require servers.view.
+        auth_path=$(plak_panel_api_path "/sites/$site_id/ssh-keys")
+    else
+        [ -n "$server_id" ] || { plak_ui_error "Incomplete personal connection data (server id missing)."; return 1; }
+        auth_path=$(plak_panel_api_path "/servers/$server_id/ssh-keys")
+    fi
+    if ! plak_connect_http POST "$panel$auth_path" "$auth_body" "$PLAK_SAVED_TOKEN" "$cf_token"; then
         plak_ui_error "Panel unreachable during key authorization."
         return 1
     fi
@@ -258,8 +282,22 @@ print(json.dumps(payload))
     case "$auth_status" in
         200|201) : ;;
         401) plak_ui_error "Token invalid. Run 'plak connect' to reconnect."; return 1 ;;
-        403) plak_ui_error "Token lacks ssh:authorize. Reconnect with a key that includes it (plak connect again or Perfil > API Keys)."; return 1 ;;
-        404) plak_ui_error "Server not found on this account (association changed?)."; return 1 ;;
+        403)
+            if plak_panel_has_account; then
+                plak_ui_error "Panel denied SSH authorization: the token needs ssh:authorize and the member needs sites.connection + sshKeys.install in $(plak_panel_account_text). Nothing was installed."
+            else
+                plak_ui_error "Token lacks ssh:authorize. Reconnect with a key that includes it (plak connect again or Perfil > API Keys)."
+            fi
+            return 1
+            ;;
+        404)
+            if plak_panel_has_account; then
+                plak_ui_error "Site not found in $(plak_panel_account_text), or its membership/access was revoked. Nothing was installed."
+            else
+                plak_ui_error "Server not found on this account (association changed?)."
+            fi
+            return 1
+            ;;
         409) plak_ui_error "A different key already uses a conflicting name. Retry — names are derived from the key."; return 1 ;;
         422) plak_ui_error "Panel refused the key: $(plak_connect_json_get "$auth_out" "message"). Nothing was installed."; return 1 ;;
         503) plak_ui_error "Provider unreachable. Retry later; nothing was installed."; return 1 ;;
@@ -330,9 +368,12 @@ print(json.dumps(payload))
     local link_file
     link_file=$(plak_panel_link_file "$local_site")
     if [ -f "$link_file" ]; then
-        local old
+        local old old_account_id
         old=$(cat "$link_file")
-        if [ "$(plak_connect_json_get "$old" "panel_url")" = "$panel" ] && [ "$(plak_connect_json_get "$old" "site.id")" = "$site_id" ]; then
+        old_account_id=$(plak_connect_json_get "$old" "account_id")
+        if [ "$(plak_connect_json_get "$old" "panel_url")" = "$panel" ] \
+            && [ "$(plak_connect_json_get "$old" "site.id")" = "$site_id" ] \
+            && [ "$old_account_id" = "$PLAK_PANEL_ACCOUNT_ID" ]; then
             [ "$json" -eq 0 ] && echo "Already linked to this panel site."
         elif [ "$yes" -eq 0 ]; then
             plak_ui_error "Local site already linked elsewhere. Pass --yes to replace (never silent)."
@@ -349,18 +390,23 @@ print(json.dumps(payload))
     account=$(plak_connect_json_get "$PLAK_SAVED_USER_JSON" "email")
     local tmp_link
     tmp_link=$(mktemp) || return 1
-    PLAK_LINK_PANEL="$panel" PLAK_LINK_ACCOUNT="$account" PLAK_LINK_SITE_ID="$site_id" PLAK_LINK_DOMAIN="$site_domain" PLAK_LINK_SERVER_ID="$server_id" PLAK_LINK_SERVER="$server_name" PLAK_LINK_ALIAS="$alias" PLAK_LINK_LOCAL="$local_site" PLAK_LINK_KIND="$site_kind" PLAK_LINK_TMP="$tmp_link" python3 -c '
+    PLAK_LINK_PANEL="$panel" PLAK_LINK_ACCOUNT="$account" PLAK_LINK_ACCOUNT_ID="$PLAK_PANEL_ACCOUNT_ID" PLAK_LINK_SITE_ID="$site_id" PLAK_LINK_DOMAIN="$site_domain" PLAK_LINK_SERVER_ID="$server_id" PLAK_LINK_SERVER="$server_name" PLAK_LINK_ALIAS="$alias" PLAK_LINK_LOCAL="$local_site" PLAK_LINK_KIND="$site_kind" PLAK_LINK_TMP="$tmp_link" python3 -c '
 import json, os, datetime
 doc = {
   "panel_url": os.environ["PLAK_LINK_PANEL"],
   "account": os.environ.get("PLAK_LINK_ACCOUNT", ""),
   "site": {"id": int(os.environ["PLAK_LINK_SITE_ID"]), "domain": os.environ["PLAK_LINK_DOMAIN"]},
-  "server": {"id": int(os.environ["PLAK_LINK_SERVER_ID"]), "name": os.environ["PLAK_LINK_SERVER"]},
   "remote": os.environ["PLAK_LINK_ALIAS"],
   "local_site": os.environ["PLAK_LINK_LOCAL"],
   "type": os.environ["PLAK_LINK_KIND"],
   "linked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }
+if os.environ.get("PLAK_LINK_SERVER_ID"):
+    doc["server"] = {"id": int(os.environ["PLAK_LINK_SERVER_ID"]), "name": os.environ.get("PLAK_LINK_SERVER", "")}
+else:
+    doc["server"] = None
+if os.environ.get("PLAK_LINK_ACCOUNT_ID"):
+    doc["account_id"] = int(os.environ["PLAK_LINK_ACCOUNT_ID"])
 open(os.environ["PLAK_LINK_TMP"], "w").write(json.dumps(doc, indent=2) + "\n")
 ' || { rm -f "$tmp_link"; return 1; }
     mv "$tmp_link" "$link_file"

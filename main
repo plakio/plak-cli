@@ -81,7 +81,7 @@ Commands:
   sshkey      Manage SSH keys
   connect     Connect this machine to your Plak panel account
   disconnect  Forget the local panel credential
-  panel       List your own panel sites and servers (read-only)
+  panel       List and operate personal or shared panel resources
   lookup      WHOIS, DNS, email security, zones and audits
   sandbox     Create, inspect, link and sync disposable sandbox sites
   add         Create a WordPress or static local site
@@ -196,7 +196,7 @@ HELP
             if declare -F plak_panel_help >/dev/null 2>&1; then
                 plak_panel_help
             else
-                echo "Usage: plak panel <sites|site|servers|server> [--json]"
+                echo "Usage: plak panel <accounts|sites|site|servers|server> [--account ID] [--json]"
             fi
             ;;
         lookup)

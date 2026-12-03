@@ -8,7 +8,10 @@
 plak_panel_server_help() {
     cat <<'HELP'
 Usage:
-  plak panel <cmd> <server> [options] [--json]
+  plak panel <cmd> <server> [--account ID] [options] [--json]
+
+  --account ID uses /api/v1/accounts/{id}; personal remains the default.
+  A 403/404 or unsupported shared route stops; it never retries another account.
 
   Services (read / servers:write):
     service-list                          List services and their status
@@ -16,7 +19,7 @@ Usage:
     service-reload <name> [--yes]         mariadb, mysql, nginx, postgresql, supervisor
 
   WP-CLI on the server (servers:write):
-    wpcli-install [--wait S] [--poll S]   Install (idempotent, then poll)
+    wpcli-install [--wait S] [--poll S]   Install (idempotent; polled on personal)
     wpcli-uninstall [--yes]               Remove
 
   PHP & OPcache:
@@ -125,8 +128,20 @@ plak_panel_srv_wpcli_install() {
         esac
     done
     plak_panel_srv_mutate POST "/api/v1/servers/$SRV_ID/wp-cli/install" || return 1
+    local cur
+    cur=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.wp_cli_installed")
+    case "$cur" in True|true|1|"true")
+        [ "$SRV_JSON" -eq 1 ] && printf '{"wp_cli_installed":true}\n' || plak_ui_success "WP-CLI installed."
+        return 0 ;;
+    esac
+    if plak_panel_has_account; then
+        # Shared server summaries intentionally omit wp_cli_installed; the
+        # confirmed install response is the authoritative result.
+        [ "$SRV_JSON" -eq 1 ] && printf '{"wp_cli_installed":"accepted"}\n' || echo "WP-CLI install accepted by the panel; check the server later."
+        return 0
+    fi
     [ "$SRV_JSON" -eq 0 ] && echo "WP-CLI install accepted; polling (up to ${wait_secs}s)..."
-    local elapsed=0 cur=""
+    local elapsed=0
     while [ "$elapsed" -lt "$wait_secs" ]; do
         sleep "$poll_secs"
         elapsed=$((elapsed + poll_secs))

@@ -9,7 +9,10 @@
 plak_panel_infra_help() {
     cat <<'HELP'
 Usage:
-  plak panel <cmd> <site> [options] [--json]
+  plak panel <cmd> <site> [--account ID] [options] [--json]
+
+  --account ID uses /api/v1/accounts/{id}; personal remains the default.
+  A 403/404 or unsupported shared route stops; it never retries another account.
 
   Databases:
     db-list                          db-add --name N --user U --password P
@@ -108,9 +111,24 @@ plak_panel_infra_crud() {
         list) plak_panel_infra_read "$resource" ;;
         add) plak_panel_infra_add "$resource" "$@" ;;
         del)
-            local id="${INF_ARGS[0]:-}"
+            local id="${INF_ARGS[0]:-}" body=""
             [ -n "$id" ] || { plak_ui_error "Usage: $resource-del <id> [--yes]"; return 1; }
-            plak_panel_infra_mutate DELETE "$resource/$id" "" "$INF_YES" \
+            if [ "$resource" = "databases" ] && plak_panel_has_account; then
+                # The shared database delete requires the reviewed impact token.
+                plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/sites/$INF_SITE_ID/databases/$id/deletion" || return 1
+                local db_name db_confirmation
+                db_name=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.database.name")
+                db_confirmation=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.confirmation")
+                [ -n "$db_name" ] && [ -n "$db_confirmation" ] || {
+                    plak_ui_error "The panel did not return a deletion review for database $id. Nothing was deleted; this command does not retry in another account."
+                    return 1
+                }
+                body=$(PLAK_N="$db_name" PLAK_C="$db_confirmation" python3 -c '
+import json, os
+print(json.dumps({"name": os.environ["PLAK_N"], "confirmation": os.environ["PLAK_C"]}))
+')
+            fi
+            plak_panel_infra_mutate DELETE "$resource/$id" "$body" "$INF_YES" \
                 "Delete $resource $id on $INF_SITE_SEL?"
             ;;
         *) plak_ui_error "Unknown $resource op '$sub'."; return 1 ;;

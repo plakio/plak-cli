@@ -81,7 +81,7 @@ Commands:
   sshkey      Manage SSH keys
   connect     Connect this machine to your Plak panel account
   disconnect  Forget the local panel credential
-  panel       List your own panel sites and servers (read-only)
+  panel       List and operate personal or shared panel resources
   lookup      WHOIS, DNS, email security, zones and audits
   sandbox     Create, inspect, link and sync disposable sandbox sites
   add         Create a WordPress or static local site
@@ -196,7 +196,7 @@ HELP
             if declare -F plak_panel_help >/dev/null 2>&1; then
                 plak_panel_help
             else
-                echo "Usage: plak panel <sites|site|servers|server> [--json]"
+                echo "Usage: plak panel <accounts|sites|site|servers|server> [--account ID] [--json]"
             fi
             ;;
         lookup)
@@ -946,6 +946,150 @@ plak_connect_validate() {
     esac
 }
 
+# Source: shared/panel-context
+# Explicit panel account context (Cuentas V1).
+#
+# Personal remains the default. `plak panel ... --account <id>` switches every
+# request for that command to /api/v1/accounts/<id>. The account is never
+# inferred from a name, a previous request or a failed personal call: a 403,
+# 404 or unsupported account route stops the command without retrying the
+# personal endpoint.
+
+PLAK_PANEL_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}"
+
+# Parse and remove --account/--account=ID from the command arguments.
+# Sets PLAK_PANEL_ARGS and PLAK_PANEL_ACCOUNT_ID.
+plak_panel_parse_account() {
+    PLAK_PANEL_ACCOUNT_ID=""
+    PLAK_PANEL_ARGS=()
+    local account=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --account)
+                if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                    plak_ui_error "Missing value for --account <id>."
+                    return 1
+                fi
+                account="$2"
+                shift 2
+                ;;
+            --account=*)
+                account="${1#*=}"
+                shift 1
+                ;;
+            *)
+                PLAK_PANEL_ARGS+=("$1")
+                shift 1
+                ;;
+        esac
+    done
+    if [ -n "$account" ]; then
+        case "$account" in
+            *[!0-9]*|0)
+                plak_ui_error "Invalid --account '$account': use the numeric account/organization id from the panel."
+                return 1
+                ;;
+        esac
+        PLAK_PANEL_ACCOUNT_ID="$account"
+    fi
+    return 0
+}
+
+plak_panel_has_account() {
+    [ -n "${PLAK_PANEL_ACCOUNT_ID:-}" ]
+}
+
+# Map a logical CLI path (/sites, /api/v1/sites, ...) to the selected API
+# namespace. Personal keeps the existing /api/v1 contract.
+plak_panel_api_path() {
+    local path="$1"
+    case "$path" in
+        /api/v1/*) path="${path#/api/v1}" ;;
+    esac
+    case "$path" in
+        /*) ;;
+        *) path="/$path" ;;
+    esac
+    if plak_panel_has_account; then
+        printf '/api/v1/accounts/%s%s' "$PLAK_PANEL_ACCOUNT_ID" "$path"
+    else
+        printf '/api/v1%s' "$path"
+    fi
+}
+
+# Map a full panel URL to the selected account namespace. Used by the shared
+# GET helper so name resolution, pagination and status polling keep the same
+# account as the command.
+plak_panel_api_url() {
+    local url="$1"
+    if ! plak_panel_has_account; then
+        printf '%s' "$url"
+        return 0
+    fi
+    case "$url" in
+        "$PLAK_PANEL_URL_OUT"/api/v1/accounts/"$PLAK_PANEL_ACCOUNT_ID"/*)
+            printf '%s' "$url"
+            ;;
+        "$PLAK_PANEL_URL_OUT"/api/v1/*)
+            local suffix="${url#"$PLAK_PANEL_URL_OUT"/api/v1}"
+            printf '%s/api/v1/accounts/%s%s' "$PLAK_PANEL_URL_OUT" "$PLAK_PANEL_ACCOUNT_ID" "$suffix"
+            ;;
+        *)
+            printf '%s' "$url"
+            ;;
+    esac
+}
+
+# Map a write path while keeping error messages based on the logical route.
+plak_panel_api_write_path() {
+    local path="$1"
+    if ! plak_panel_has_account; then
+        printf '%s' "$path"
+        return 0
+    fi
+    case "$path" in
+        "/api/v1/accounts/$PLAK_PANEL_ACCOUNT_ID"/*)
+            printf '%s' "$path"
+            ;;
+        /api/v1/*)
+            printf '/api/v1/accounts/%s%s' "$PLAK_PANEL_ACCOUNT_ID" "${path#/api/v1}"
+            ;;
+        *)
+            printf '%s' "$path"
+            ;;
+    esac
+}
+
+# Commands without a shared-account route fail closed instead of falling back.
+plak_panel_require_personal() {
+    local command="$1"
+    if plak_panel_has_account; then
+        plak_ui_error "$command has no shared /api/v1/accounts/{id} equivalent on this panel."
+        plak_ui_error "It was not retried against the personal account. Use 'plak panel $command' without --account, or use the panel."
+        return 1
+    fi
+    return 0
+}
+
+# Global reads (the account list itself) are not scoped to one account.
+plak_panel_require_global() {
+    local command="$1"
+    if plak_panel_has_account; then
+        plak_ui_error "$command lists every account available to the token and does not accept --account."
+        plak_ui_error "Run it without --account, then pass the selected id to the command that needs it."
+        return 1
+    fi
+    return 0
+}
+
+plak_panel_account_text() {
+    if plak_panel_has_account; then
+        printf 'account #%s' "$PLAK_PANEL_ACCOUNT_ID"
+    else
+        printf 'personal account'
+    fi
+}
+
 # Source: shared/panel-migrate
 # Panel revalidation for push/pull (CLI-27).
 #
@@ -966,7 +1110,7 @@ plak_panel_revalidate_link() {
     link_file=$(plak_panel_link_file "$local_site")
     [ -f "$link_file" ] || return 0
 
-    local link panel account site_id site_domain link_remote current_remote sandbox_remote
+    local link panel account account_id site_id site_domain link_remote current_remote sandbox_remote
     link=$(cat "$link_file")
     link_remote=$(plak_connect_json_get "$link" "remote")
     current_remote=$(cat "$SITES_DIR/$local_site.localhost/.remote" 2>/dev/null || true)
@@ -984,6 +1128,7 @@ plak_panel_revalidate_link() {
 
     panel=$(plak_connect_json_get "$link" "panel_url")
     account=$(plak_connect_json_get "$link" "account")
+    account_id=$(plak_connect_json_get "$link" "account_id")
     site_id=$(plak_connect_json_get "$link" "site.id")
     site_domain=$(plak_connect_json_get "$link" "site.domain")
 
@@ -1003,8 +1148,11 @@ plak_panel_revalidate_link() {
         return 1
     fi
 
-    local cf_token="${PLAK_CF_ACCESS_TOKEN:-}"
-    if ! plak_connect_http GET "$panel/api/v1/sites/$site_id" "" "$PLAK_SAVED_TOKEN" "$cf_token"; then
+    local cf_token="${PLAK_CF_ACCESS_TOKEN:-}" site_path="/api/v1/sites/$site_id"
+    if [ -n "$account_id" ]; then
+        site_path="/api/v1/accounts/$account_id/sites/$site_id"
+    fi
+    if ! plak_connect_http GET "$panel$site_path" "" "$PLAK_SAVED_TOKEN" "$cf_token"; then
         plak_ui_error "Panel unreachable while revalidating '$site_domain'. Nothing ran."
         return 1
     fi
@@ -1016,6 +1164,14 @@ plak_panel_revalidate_link() {
         200) : ;;
         401)
             plak_ui_error "Token invalid, revoked or expired. Run 'plak connect' to reconnect — the linked SSH authorization itself is independent and unchanged."
+            return 1
+            ;;
+        403)
+            if [ -n "$account_id" ]; then
+                plak_ui_error "Access to account #$account_id for '$site_domain' was not granted. Nothing ran; the personal account was not tried."
+            else
+                plak_ui_error "Access to '$site_domain' was not granted. Nothing ran."
+            fi
             return 1
             ;;
         404)
@@ -11966,49 +12122,61 @@ plak_lookup() {
 plak_panel_help() {
     cat <<'HELP'
 Usage:
-  plak panel sites [--page N] [--per-page N] [--all] [--json] [--panel URL] [--dev]
-  plak panel site <id|domain> [--json] [--panel URL] [--dev]
-  plak panel servers [--page N] [--per-page N] [--all] [--json] [--panel URL] [--dev]
-  plak panel server <id|name> [--json] [--panel URL] [--dev]
-  plak panel providers [--json]
-  plak panel offers [--provider NAME] [--family KEY] [--region ID|NAME] [--json]
-  plak panel buy-server --offer ID --region ID --name N [--os OS] [--database DB] [--php V] [--wait SECS] [--poll SECS] [--json] [--new]
-  plak panel purchase-request <id> [--wait SECS] [--poll SECS] [--json]
-  plak panel purchases [--json]
-  plak panel create-server --name N --provider ID --region ID --plan ID [--json] (legacy)
-  plak panel delete-server <id|name> [--yes] [--json]
-  plak panel restart-server <id|name> [--yes] [--json]
-  plak panel create-site --domain D --server <id|name> [--json]
-  plak panel delete-site <id|domain> [--yes] [--json]
+  plak panel accounts [--json]
+  plak panel sites [--account ID] [--page N] [--per-page N] [--all] [--json] [--panel URL] [--dev]
+  plak panel site <id|domain> [--account ID] [--json] [--panel URL] [--dev]
+  plak panel servers [--account ID] [--page N] [--per-page N] [--all] [--json] [--panel URL] [--dev]
+  plak panel server <id|name> [--account ID] [--json] [--panel URL] [--dev]
+  plak panel providers [--account ID] [--json]
+  plak panel offers [--account ID] [--provider NAME] [--family KEY] [--region ID|NAME] [--json]
+  plak panel buy-server --offer ID --region ID --name N [--account ID] [--os OS] [--database DB] [--php V] [--wait SECS] [--poll SECS] [--json] [--new]
+  plak panel purchase-request <id> [--account ID] [--wait SECS] [--poll SECS] [--json]
+  plak panel purchases [--account ID] [--json]
+  plak panel create-server --name N --provider ID --region ID --plan ID [--json] (legacy, personal only)
+  plak panel delete-server <id|name> [--account ID] [--yes] [--json]
+  plak panel restart-server <id|name> [--account ID] [--yes] [--json]
+  plak panel create-site --domain D --server <id|name> [--account ID] [--json]
+  plak panel delete-site <id|domain> [--account ID] [--yes] [--json]
   WordPress reads/writes (sites:write for mutations):
-  plak panel wp-overview|wp-themes|wp-plugins <site> [--refresh] [--json]
-  plak panel wp-theme-activate|wp-theme-update|wp-theme-install|wp-theme-delete <site> <slug...> [--json]
-  plak panel wp-plugin-activate|wp-plugin-deactivate|wp-plugin-update|wp-plugin-install|wp-plugin-delete <site> <slug...> [--json]
-  plak panel wp-complete-install|wp-mark-installed|wp-install-wpcli|wp-xmlrpc <site> [...] [--json]
-  plak panel wp-search-replace|wp-cli|wp-set-php|wp-set-robots <site> [...] [--json]
+  plak panel wp-overview|wp-themes|wp-plugins <site> [--account ID] [--refresh] [--json]
+  plak panel wp-theme-activate|wp-theme-update|wp-theme-install|wp-theme-delete <site> <slug...> [--account ID] [--json]
+  plak panel wp-plugin-activate|wp-plugin-deactivate|wp-plugin-update|wp-plugin-install|wp-plugin-delete <site> <slug...> [--account ID] [--json]
+  plak panel wp-complete-install|wp-mark-installed|wp-install-wpcli|wp-xmlrpc <site> [...] [--account ID] [--json]
+  plak panel wp-search-replace|wp-cli|wp-set-php|wp-set-robots <site> [...] [--account ID] [--json]
   Server operations:
-  plak panel service-list|service-restart|service-reload|wpcli-install|wpcli-uninstall <server> [...]
-  plak panel php-info|php-install|php-cli-set|opcache-enable|opcache-disable|opcache-refresh <server> [...]
-  plak panel firewall-list|firewall-add|firewall-del|users-list|users-add|users-del <server> [...]
+  plak panel service-list|service-restart|service-reload|wpcli-install|wpcli-uninstall <server> [...] [--account ID]
+  plak panel php-info|php-install|php-cli-set|opcache-enable|opcache-disable|opcache-refresh <server> [...] [--account ID]
+  plak panel firewall-list|firewall-add|firewall-del|users-list|users-add|users-del <server> [...] [--account ID]
   Site infra (databases, cronjobs, certificates, redirects, aliases, DNS, HTTP auth, cache, apps):
-  plak panel db-list|db-add|db-del|cron-list|cron-add|cron-del|cert-list|cert-add|cert-del <site> [...]
-  plak panel redirect-list|redirect-add|redirect-del|alias-list|alias-add|alias-del|dns-list|dns-add|dns-update|dns-del <site> [...]
-  plak panel authuser-list|authuser-add|authuser-del|cache-info|cache-enable|cache-disable|cache-flush|cache-opcache-refresh <site> [...]
-  plak panel app-info|app-install|app-uninstall <site> [...]
+  plak panel db-list|db-add|db-del|cron-list|cron-add|cron-del|cert-list|cert-add|cert-del <site> [...] [--account ID]
+  plak panel redirect-list|redirect-add|redirect-del|alias-list|alias-add|alias-del|dns-list|dns-add|dns-update|dns-del <site> [...] [--account ID]
+  plak panel authuser-list|authuser-add|authuser-del|cache-info|cache-enable|cache-disable|cache-flush|cache-opcache-refresh <site> [...] [--account ID]
+  plak panel app-info|app-install|app-uninstall <site> [...] [--account ID]
   Details per area: plak panel <any-cmd> help   (e.g. plak panel db-add help)
-  plak panel link <panel-site> <local-site> [--system-user USER] [--path PATH]
+  plak panel link <panel-site> <local-site> [--account ID] [--system-user USER] [--path PATH]
 
-List, inspect and operate your own panel sites and servers.
+List, inspect and operate panel sites and servers. `plak panel accounts`
+discovers the personal and shared account ids available to the token; it is a
+global read and does not accept --account. Without --account every other
+command keeps using the personal workspace. With --account ID it uses
+/api/v1/accounts/{id}: the id comes from `plak panel accounts` or the panel,
+never inferred from a name. A 403, 404 or unsupported account route stops the
+command; it is never retried against another account or the personal space.
 
 Panel purchases (billing:request): offers, buy-server, purchase-request and
-purchases. The CLI never approves or pays: the account holder opens the
-internal approval_url in an authenticated browser. --yes is not approval.
-Re-running buy-server with the same offer/region/name resumes the stored
-request; after a timeout use purchase-request <id>, never a blind retry.
+purchases. In the personal flow the account holder opens the internal
+approval_url in an authenticated browser. In a shared account the member
+submits the request and the owner reviews, approves and pays in the panel;
+members never receive checkout, invoice, card or Polar portal access.
+--yes is not approval. Re-running buy-server with the same offer/region/name
+resumes the stored request; after a timeout use purchase-request <id>, never a
+blind retry. idempotency records are separate for each --account.
 buy-server accepts --os, --database and --php (defaults: ubuntu-24-04-lts,
 mysql, 8.4); the runtime configuration is part of the local fingerprint.
 Legacy create-server may answer purchase_required and points to the new flow.
 
+  --account ID              Use /api/v1/accounts/{id} for commands that have
+                            a shared equivalent. Personal remains the default.
   --page N / --per-page N   Pagination (per-page 1-100, default 25).
   --all                     Walk every page (for inventories and selection).
   --json                    Machine-readable output.
@@ -12068,6 +12236,7 @@ plak_panel_network_error() {
 plak_panel_get() {
     local url="$1"
     local cf_token="${PLAK_CF_ACCESS_TOKEN:-}"
+    url=$(plak_panel_api_url "$url")
     PLAK_PANEL_RETRYABLE=0
     if ! plak_connect_http GET "$url" "" "$PLAK_SAVED_TOKEN" "$cf_token"; then
         PLAK_PANEL_RETRYABLE=1
@@ -12092,11 +12261,25 @@ plak_panel_get() {
                 plak_ui_error "Account blocked. Contact support."
             else
                 case "$url" in
-                    */api/v1/billing/offers*)
-                        plak_ui_error "Token lacks user:read. Reconnect or create a key with user:read in Perfil > API Keys."
+                    */api/v1/accounts)
+                        plak_ui_error "Token lacks user:read, which is required to list the accounts available to this credential."
                         ;;
-                    */api/v1/billing/purchase-requests*)
-                        plak_ui_error "Token lacks the billing:request scope. Grant it in the panel (Perfil > API Keys, tick billing:request). It can request a purchase and check its status; it cannot approve or pay."
+                    */billing/offers*)
+                        if plak_panel_has_account; then
+                            plak_ui_error "The shared catalog needs user:read plus the requests.create grant in $(plak_panel_account_text). The CLI did not retry the personal catalog."
+                        else
+                            plak_ui_error "Token lacks user:read. Reconnect or create a key with user:read in Perfil > API Keys."
+                        fi
+                        ;;
+                    */billing/purchase-requests*)
+                        if plak_panel_has_account; then
+                            plak_ui_error "The shared request needs the billing:request token scope and the matching requests.create/viewOwn grant in $(plak_panel_account_text). The CLI did not retry the personal request."
+                        else
+                            plak_ui_error "Token lacks the billing:request scope. Grant it in the panel (Perfil > API Keys, tick billing:request). It can request a purchase and check its status; it cannot approve or pay."
+                        fi
+                        ;;
+                    *"/accounts/"*)
+                        plak_ui_error "Access to this account or operation was not granted. The CLI did not retry the personal workspace; ask the organization owner to review your access."
                         ;;
                     *)
                         plak_ui_error "Forbidden for this token. Check 'plak connect status'."
@@ -12109,6 +12292,12 @@ plak_panel_get() {
             case "$url" in
                 */api/v1/providers*)
                     plak_ui_error "The legacy providers endpoint is not available on this panel. Use 'plak panel offers' for current provider, region and plan references."
+                    ;;
+                */api/v1/accounts)
+                    plak_ui_error "Account discovery is not available on this panel. Pass --account ID explicitly or update the panel; nothing was retried."
+                    ;;
+                *"/accounts/"*)
+                    plak_ui_error "Not found in $(plak_panel_account_text), or the shared route is not available. Nothing was retried against the personal account."
                     ;;
                 *)
                     plak_ui_error "Not found on this account."
@@ -12203,7 +12392,7 @@ plak_panel_list() {
 
     local walk_file
     walk_file=$(mktemp) || return 1
-    PLAK_WALK_FIRST="$first" PLAK_WALK_KIND="$kind" PLAK_WALK_BASE="$PLAK_PANEL_URL_OUT/api/v1/$kind" PLAK_WALK_PER="$per_page" PLAK_WALK_TOKEN="$PLAK_SAVED_TOKEN" PLAK_WALK_CF="${PLAK_CF_ACCESS_TOKEN:-}" python3 -c '
+    PLAK_WALK_FIRST="$first" PLAK_WALK_KIND="$kind" PLAK_WALK_BASE="$PLAK_PANEL_URL_OUT$(plak_panel_api_path "/$kind")" PLAK_WALK_PER="$per_page" PLAK_WALK_TOKEN="$PLAK_SAVED_TOKEN" PLAK_WALK_CF="${PLAK_CF_ACCESS_TOKEN:-}" python3 -c '
 import json, os, urllib.request
 first = json.loads(os.environ["PLAK_WALK_FIRST"])
 if isinstance(first.get("data"), list) and "last_page" in first:
@@ -12291,11 +12480,59 @@ for item in doc.get("data", []):
     fi
 }
 
+plak_panel_accounts() {
+    case "${1:-}" in
+        help|--help|-h) plak_panel_help; return 0 ;;
+    esac
+    local json=0
+    for a in "$@"; do
+        case "$a" in
+            --json) json=1 ;;
+            *) plak_ui_error "Unknown flag: $a"; return 1 ;;
+        esac
+    done
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/accounts" || return 1
+    if [ "$json" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    PLAK_JSON_DOC="$PLAK_PANEL_JSON" python3 -c '
+import json, os
+items = json.loads(os.environ["PLAK_JSON_DOC"]).get("data", [])
+if not items:
+    print("No accounts available for this token.")
+else:
+    print("%-6s %-30s %-8s %s" % ("ID", "NAME", "ROLE", "TYPE"))
+    for item in items:
+        kind = "personal" if item.get("personal") else "shared"
+        print("%-6s %-30s %-8s %s" % (
+            item.get("id", "?"), (item.get("name") or "")[:30],
+            item.get("role") or "-", kind,
+        ))
+    print("")
+    print("Use --account ID with another panel command to select a shared account.")
+' 2>/dev/null || { plak_ui_error "Invalid accounts response."; return 1; }
+}
+
 plak_panel() {
     plak_connect_require_deps || return 1
+    plak_panel_parse_account "$@" || return 1
+    set -- ${PLAK_PANEL_ARGS[@]+"${PLAK_PANEL_ARGS[@]}"}
     local action="${1:-help}"
     [ "$#" -gt 0 ] && shift
     case "$action" in
+        providers|offers|buy-server|purchase-request|purchase|purchases|purchase-requests|create-server|delete-server|restart-server|create-site|delete-site)
+            case "${1:-}" in
+                help|--help|-h) plak_panel_write_help; return 0 ;;
+            esac
+            ;;
+    esac
+    case "$action" in
+        accounts|organizations)
+            plak_panel_require_global "panel accounts" || return 1
+            plak_panel_require_connection "$@" || return 1
+            plak_panel_accounts "$@"
+            ;;
         sites)
             plak_panel_require_connection "$@" || return 1
             plak_panel_list sites "$@"
@@ -12346,6 +12583,7 @@ plak_panel() {
             plak_panel_purchases "$@"
             ;;
         create-server)
+            plak_panel_require_personal "panel create-server" || return 1
             plak_panel_require_connection "$@" || return 1
             plak_panel_create_server "$@"
             ;;
@@ -12400,7 +12638,10 @@ plak_panel() {
 plak_panel_infra_help() {
     cat <<'HELP'
 Usage:
-  plak panel <cmd> <site> [options] [--json]
+  plak panel <cmd> <site> [--account ID] [options] [--json]
+
+  --account ID uses /api/v1/accounts/{id}; personal remains the default.
+  A 403/404 or unsupported shared route stops; it never retries another account.
 
   Databases:
     db-list                          db-add --name N --user U --password P
@@ -12499,9 +12740,24 @@ plak_panel_infra_crud() {
         list) plak_panel_infra_read "$resource" ;;
         add) plak_panel_infra_add "$resource" "$@" ;;
         del)
-            local id="${INF_ARGS[0]:-}"
+            local id="${INF_ARGS[0]:-}" body=""
             [ -n "$id" ] || { plak_ui_error "Usage: $resource-del <id> [--yes]"; return 1; }
-            plak_panel_infra_mutate DELETE "$resource/$id" "" "$INF_YES" \
+            if [ "$resource" = "databases" ] && plak_panel_has_account; then
+                # The shared database delete requires the reviewed impact token.
+                plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/sites/$INF_SITE_ID/databases/$id/deletion" || return 1
+                local db_name db_confirmation
+                db_name=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.database.name")
+                db_confirmation=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.confirmation")
+                [ -n "$db_name" ] && [ -n "$db_confirmation" ] || {
+                    plak_ui_error "The panel did not return a deletion review for database $id. Nothing was deleted; this command does not retry in another account."
+                    return 1
+                }
+                body=$(PLAK_N="$db_name" PLAK_C="$db_confirmation" python3 -c '
+import json, os
+print(json.dumps({"name": os.environ["PLAK_N"], "confirmation": os.environ["PLAK_C"]}))
+')
+            fi
+            plak_panel_infra_mutate DELETE "$resource/$id" "$body" "$INF_YES" \
                 "Delete $resource $id on $INF_SITE_SEL?"
             ;;
         *) plak_ui_error "Unknown $resource op '$sub'."; return 1 ;;
@@ -12732,13 +12988,17 @@ print(json.dumps(p))'
 plak_panel_link_help() {
     cat <<'HELP'
 Usage:
-  plak panel link <panel-site> <local-site> [--system-user USER] [--path PATH]
+  plak panel link <panel-site> <local-site> [--account ID] [--system-user USER] [--path PATH]
                  [--key PRIVATE_KEY | --generate] [--alias NAME] [--yes] [--json]
   plak panel unlink <local-site> [--yes]
   plak panel links [--json]
 
 Link one of your panel sites to a local Plak site for push/pull.
 
+  --account ID   Link a site from /api/v1/accounts/{id}. The id is saved in
+                 .panel-link so push/pull revalidate the same account later.
+                 Shared links authorize the key through the site route, so they
+                 need sites.connection + sshKeys.install but not servers.view.
   <panel-site>   Panel site id or exact domain (see 'plak panel sites').
   <local-site>   Local site name (must exist; create with 'plak add' first).
   --system-user  Remote system user for SSH. Interactive pick from the
@@ -12813,6 +13073,7 @@ plak_panel_pick_local_key() {
 }
 
 plak_panel_link() {
+    case "${1:-}" in help|--help|-h) plak_panel_link_help; return 0 ;; esac
     local site_sel="" local_site="" system_user="" remote_path="" key_file="" generate=0 alias="" yes=0 json=0
     local positional=()
     while [ $# -gt 0 ]; do
@@ -12881,7 +13142,13 @@ for item in json.loads(os.environ["PLAK_JSON_DOC"]).get("data", []):
     # missing flag at a time (system user first, then the key).
     if [ ! -t 0 ] || [ "$yes" -eq 1 ]; then
         local missing=() joined
-        [ -z "$system_user" ] && [ "$n_users" -gt 0 ] && missing+=("--system-user <user>")
+        if [ -z "$system_user" ]; then
+            if plak_panel_has_account; then
+                [ "$n_users" -gt 1 ] && missing+=("--system-user <user>")
+            else
+                [ "$n_users" -gt 0 ] && missing+=("--system-user <user>")
+            fi
+        fi
         [ -z "$remote_path" ] && [ "$n_users" -eq 0 ] && missing+=("--path <remote-root>")
         [ -z "$key_file" ] && [ "$generate" -eq 0 ] && missing+=("--key <private-key>|--generate")
         if [ "${#missing[@]}" -gt 0 ]; then
@@ -12893,7 +13160,11 @@ for item in json.loads(os.environ["PLAK_JSON_DOC"]).get("data", []):
     fi
 
     if [ -z "$system_user" ]; then
-        if [ "$n_users" -eq 0 ]; then
+        if plak_panel_has_account && [ "$n_users" -eq 1 ]; then
+            # The shared connection only lists users linked to this site.
+            system_user=$(PLAK_JSON_DOC="$users_json" python3 -c 'import json,os; print(json.loads(os.environ["PLAK_JSON_DOC"])[0]["name"])')
+            [ "$json" -eq 0 ] && echo "Using the site's only linked system user: $system_user"
+        elif [ "$n_users" -eq 0 ]; then
             system_user=""
             [ "$json" -eq 0 ] && echo "No system users listed: authorizing a server-wide key."
         elif [ -t 0 ] && plak_command_exists gum && [ "$yes" -eq 0 ]; then
@@ -12969,7 +13240,16 @@ if os.environ.get("PLAK_SU"):
     payload["system_user"] = os.environ["PLAK_SU"]
 print(json.dumps(payload))
 ')
-    if ! plak_connect_http POST "$panel/api/v1/servers/$server_id/ssh-keys" "$auth_body" "$PLAK_SAVED_TOKEN" "$cf_token"; then
+    local auth_path
+    if plak_panel_has_account; then
+        # Site-scoped route: the panel derives the server and never accepts
+        # server_id, so the link does not require servers.view.
+        auth_path=$(plak_panel_api_path "/sites/$site_id/ssh-keys")
+    else
+        [ -n "$server_id" ] || { plak_ui_error "Incomplete personal connection data (server id missing)."; return 1; }
+        auth_path=$(plak_panel_api_path "/servers/$server_id/ssh-keys")
+    fi
+    if ! plak_connect_http POST "$panel$auth_path" "$auth_body" "$PLAK_SAVED_TOKEN" "$cf_token"; then
         plak_ui_error "Panel unreachable during key authorization."
         return 1
     fi
@@ -12978,8 +13258,22 @@ print(json.dumps(payload))
     case "$auth_status" in
         200|201) : ;;
         401) plak_ui_error "Token invalid. Run 'plak connect' to reconnect."; return 1 ;;
-        403) plak_ui_error "Token lacks ssh:authorize. Reconnect with a key that includes it (plak connect again or Perfil > API Keys)."; return 1 ;;
-        404) plak_ui_error "Server not found on this account (association changed?)."; return 1 ;;
+        403)
+            if plak_panel_has_account; then
+                plak_ui_error "Panel denied SSH authorization: the token needs ssh:authorize and the member needs sites.connection + sshKeys.install in $(plak_panel_account_text). Nothing was installed."
+            else
+                plak_ui_error "Token lacks ssh:authorize. Reconnect with a key that includes it (plak connect again or Perfil > API Keys)."
+            fi
+            return 1
+            ;;
+        404)
+            if plak_panel_has_account; then
+                plak_ui_error "Site not found in $(plak_panel_account_text), or its membership/access was revoked. Nothing was installed."
+            else
+                plak_ui_error "Server not found on this account (association changed?)."
+            fi
+            return 1
+            ;;
         409) plak_ui_error "A different key already uses a conflicting name. Retry — names are derived from the key."; return 1 ;;
         422) plak_ui_error "Panel refused the key: $(plak_connect_json_get "$auth_out" "message"). Nothing was installed."; return 1 ;;
         503) plak_ui_error "Provider unreachable. Retry later; nothing was installed."; return 1 ;;
@@ -13050,9 +13344,12 @@ print(json.dumps(payload))
     local link_file
     link_file=$(plak_panel_link_file "$local_site")
     if [ -f "$link_file" ]; then
-        local old
+        local old old_account_id
         old=$(cat "$link_file")
-        if [ "$(plak_connect_json_get "$old" "panel_url")" = "$panel" ] && [ "$(plak_connect_json_get "$old" "site.id")" = "$site_id" ]; then
+        old_account_id=$(plak_connect_json_get "$old" "account_id")
+        if [ "$(plak_connect_json_get "$old" "panel_url")" = "$panel" ] \
+            && [ "$(plak_connect_json_get "$old" "site.id")" = "$site_id" ] \
+            && [ "$old_account_id" = "$PLAK_PANEL_ACCOUNT_ID" ]; then
             [ "$json" -eq 0 ] && echo "Already linked to this panel site."
         elif [ "$yes" -eq 0 ]; then
             plak_ui_error "Local site already linked elsewhere. Pass --yes to replace (never silent)."
@@ -13069,18 +13366,23 @@ print(json.dumps(payload))
     account=$(plak_connect_json_get "$PLAK_SAVED_USER_JSON" "email")
     local tmp_link
     tmp_link=$(mktemp) || return 1
-    PLAK_LINK_PANEL="$panel" PLAK_LINK_ACCOUNT="$account" PLAK_LINK_SITE_ID="$site_id" PLAK_LINK_DOMAIN="$site_domain" PLAK_LINK_SERVER_ID="$server_id" PLAK_LINK_SERVER="$server_name" PLAK_LINK_ALIAS="$alias" PLAK_LINK_LOCAL="$local_site" PLAK_LINK_KIND="$site_kind" PLAK_LINK_TMP="$tmp_link" python3 -c '
+    PLAK_LINK_PANEL="$panel" PLAK_LINK_ACCOUNT="$account" PLAK_LINK_ACCOUNT_ID="$PLAK_PANEL_ACCOUNT_ID" PLAK_LINK_SITE_ID="$site_id" PLAK_LINK_DOMAIN="$site_domain" PLAK_LINK_SERVER_ID="$server_id" PLAK_LINK_SERVER="$server_name" PLAK_LINK_ALIAS="$alias" PLAK_LINK_LOCAL="$local_site" PLAK_LINK_KIND="$site_kind" PLAK_LINK_TMP="$tmp_link" python3 -c '
 import json, os, datetime
 doc = {
   "panel_url": os.environ["PLAK_LINK_PANEL"],
   "account": os.environ.get("PLAK_LINK_ACCOUNT", ""),
   "site": {"id": int(os.environ["PLAK_LINK_SITE_ID"]), "domain": os.environ["PLAK_LINK_DOMAIN"]},
-  "server": {"id": int(os.environ["PLAK_LINK_SERVER_ID"]), "name": os.environ["PLAK_LINK_SERVER"]},
   "remote": os.environ["PLAK_LINK_ALIAS"],
   "local_site": os.environ["PLAK_LINK_LOCAL"],
   "type": os.environ["PLAK_LINK_KIND"],
   "linked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }
+if os.environ.get("PLAK_LINK_SERVER_ID"):
+    doc["server"] = {"id": int(os.environ["PLAK_LINK_SERVER_ID"]), "name": os.environ.get("PLAK_LINK_SERVER", "")}
+else:
+    doc["server"] = None
+if os.environ.get("PLAK_LINK_ACCOUNT_ID"):
+    doc["account_id"] = int(os.environ["PLAK_LINK_ACCOUNT_ID"])
 open(os.environ["PLAK_LINK_TMP"], "w").write(json.dumps(doc, indent=2) + "\n")
 ' || { rm -f "$tmp_link"; return 1; }
     mv "$tmp_link" "$link_file"
@@ -13171,7 +13473,10 @@ plak_panel_links() {
 plak_panel_server_help() {
     cat <<'HELP'
 Usage:
-  plak panel <cmd> <server> [options] [--json]
+  plak panel <cmd> <server> [--account ID] [options] [--json]
+
+  --account ID uses /api/v1/accounts/{id}; personal remains the default.
+  A 403/404 or unsupported shared route stops; it never retries another account.
 
   Services (read / servers:write):
     service-list                          List services and their status
@@ -13179,7 +13484,7 @@ Usage:
     service-reload <name> [--yes]         mariadb, mysql, nginx, postgresql, supervisor
 
   WP-CLI on the server (servers:write):
-    wpcli-install [--wait S] [--poll S]   Install (idempotent, then poll)
+    wpcli-install [--wait S] [--poll S]   Install (idempotent; polled on personal)
     wpcli-uninstall [--yes]               Remove
 
   PHP & OPcache:
@@ -13288,8 +13593,20 @@ plak_panel_srv_wpcli_install() {
         esac
     done
     plak_panel_srv_mutate POST "/api/v1/servers/$SRV_ID/wp-cli/install" || return 1
+    local cur
+    cur=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.wp_cli_installed")
+    case "$cur" in True|true|1|"true")
+        [ "$SRV_JSON" -eq 1 ] && printf '{"wp_cli_installed":true}\n' || plak_ui_success "WP-CLI installed."
+        return 0 ;;
+    esac
+    if plak_panel_has_account; then
+        # Shared server summaries intentionally omit wp_cli_installed; the
+        # confirmed install response is the authoritative result.
+        [ "$SRV_JSON" -eq 1 ] && printf '{"wp_cli_installed":"accepted"}\n' || echo "WP-CLI install accepted by the panel; check the server later."
+        return 0
+    fi
     [ "$SRV_JSON" -eq 0 ] && echo "WP-CLI install accepted; polling (up to ${wait_secs}s)..."
-    local elapsed=0 cur=""
+    local elapsed=0
     while [ "$elapsed" -lt "$wait_secs" ]; do
         sleep "$poll_secs"
         elapsed=$((elapsed + poll_secs))
@@ -13443,7 +13760,10 @@ plak_panel_server() {
 plak_panel_wp_help() {
     cat <<'HELP'
 Usage:
-  plak panel <cmd> <site> [options] [--json]
+  plak panel <cmd> <site> [--account ID] [options] [--json]
+
+  --account ID uses /api/v1/accounts/{id}; personal remains the default.
+  A 403/404 or unsupported shared route stops; it never retries another account.
 
   Reads (user:read):
     wp-overview [--refresh]              Version, counts, theme (or reason)
@@ -13802,29 +14122,36 @@ plak_panel_wp() {
 plak_panel_write_help() {
     cat <<'HELP'
 Usage:
-  plak panel providers [--json]
-  plak panel offers [--provider NAME] [--family KEY] [--region ID|NAME] [--json]
-  plak panel buy-server --offer ID --region ID --name N
+  plak panel providers [--account ID] [--json]
+  plak panel offers [--account ID] [--provider NAME] [--family KEY] [--region ID|NAME] [--json]
+  plak panel buy-server --offer ID --region ID --name N [--account ID]
                        [--os OS] [--database DB] [--php V]
                        [--wait SECS] [--poll SECS] [--json] [--new]
-  plak panel purchase-request <id> [--wait SECS] [--poll SECS] [--json]
-  plak panel purchases [--json]
+  plak panel purchase-request <id> [--account ID] [--wait SECS] [--poll SECS] [--json]
+  plak panel purchases [--account ID] [--json]
   plak panel create-server --name N --provider ID --region ID --plan ID
-                         [--database T] [--php V] [--os O] [--wait SECS] [--poll SECS] [--json] (legacy)
-  plak panel delete-server <id|name> [--yes] [--json]
-  plak panel restart-server <id|name> [--yes] [--json]
-  plak panel create-site --domain D --server <id|name> [--wait SECS] [--poll SECS] [--json]
-  plak panel delete-site <id|domain> [--yes] [--json]
+                         [--database T] [--php V] [--os O] [--wait SECS] [--poll SECS] [--json] (legacy, personal only)
+  plak panel delete-server <id|name> [--account ID] [--yes] [--json]
+  plak panel restart-server <id|name> [--account ID] [--yes] [--json]
+  plak panel create-site --domain D --server <id|name> [--account ID] [--wait SECS] [--poll SECS] [--json]
+  plak panel delete-site <id|domain> [--account ID] [--yes] [--json]
 
-Create and operate your own panel servers and sites (write API).
+Create and operate panel servers and sites (write API). Without --account the
+command uses the personal workspace. With --account ID it uses
+/api/v1/accounts/{id}; 403/404/unsupported shared routes stop without falling
+back to the personal account.
 
   providers         Show provider/region/plan references (legacy endpoint
                     retired; derived from offers). Use offers for purchases.
-  offers            Show public server offers (free accounts can browse).
+  offers            Show server offers available to the selected account.
                     Filter with --provider, --family or --region.
-  buy-server        Request a server purchase; the account holder approves/pays.
+  buy-server        Request a server purchase. Personal: the holder approves/pays
+                    via approval_url. Shared: a member requests and the owner
+                    approves/pays in the panel; only the request id is required,
+                    and detail_url appears only with requests.viewOwn.
   purchase-request  Show or poll one purchase request by id.
-  purchases         List purchase requests recorded on this machine.
+  purchases         List purchase requests recorded on this machine, optionally
+                    scoped to one --account.
   --wait SECS       Max seconds to wait for provisioning (default 600 for
                     create-server; 0 for buy-server/purchase-request).
   --poll SECS       Poll interval (default 15 for create-server; 10 for purchases).
@@ -13848,13 +14175,15 @@ keys carry read + SSH only.
 
 Purchases need billing:request (opt-in in Perfil > API Keys); browsing the
 catalog needs user:read. buy-server/purchase-request do not require user:read.
-The CLI only receives the internal approval_url; it never receives or prints
-a Polar checkout/customer-portal URL or token. Re-running buy-server with the same
-offer/region/name resumes the stored request instead of creating another one.
-OS/database/PHP are part of the local purchase fingerprint: changing them with
-the same --name never silently reuses the previous request.
-Legacy create-server may answer servers.purchase_required; it never falls
-back to global or comped creation.
+In the personal flow the CLI only receives the internal approval_url. In a
+shared flow the member may receive only the request id (detail_url requires
+requests.viewOwn); the owner approves/pays in the panel. The CLI never receives
+or prints a Polar checkout/customer-portal URL or token. Re-running buy-server
+with the same offer/region/name resumes the stored request in that account
+instead of creating another one. OS/database/PHP are part of the local purchase
+fingerprint: changing them with the same --name never silently reuses the
+previous request. Legacy create-server may answer servers.purchase_required; it
+never falls back to global or comped creation and is personal-only.
 HELP
 }
 
@@ -13863,6 +14192,7 @@ HELP
 plak_panel_write_call() {
     local method="$1" path="$2" body="${3:-}"
     local cf_token="${PLAK_CF_ACCESS_TOKEN:-}"
+    path=$(plak_panel_api_write_path "$path")
     if ! plak_connect_http "$method" "$PLAK_PANEL_URL_OUT$path" "$body" "$PLAK_SAVED_TOKEN" "$cf_token"; then
         plak_panel_network_error
         return 1
@@ -13884,8 +14214,15 @@ plak_panel_write_call() {
             case "$(plak_connect_json_get "$PLAK_HTTP_BODY" "code")" in
                 personal_token.forbidden)
                     case "$path" in
-                        /api/v1/billing/purchase-requests*)
-                            plak_ui_error "Token lacks the billing:request scope. Grant it in the panel (Perfil > API Keys, tick billing:request). It can request a purchase and check its status; it cannot approve or pay."
+                        */billing/purchase-requests*)
+                            if plak_panel_has_account; then
+                                plak_ui_error "The shared request needs the billing:request token scope and the requests.create grant in $(plak_panel_account_text). The CLI did not retry the personal account."
+                            else
+                                plak_ui_error "Token lacks the billing:request scope. Grant it in the panel (Perfil > API Keys, tick billing:request). It can request a purchase and check its status; it cannot approve or pay."
+                            fi
+                            ;;
+                        *"/accounts/"*)
+                            plak_ui_error "The account or the delegated action was not granted for this token. Ask the organization owner to review your access; the CLI did not retry the personal workspace."
                             ;;
                         *)
                             plak_ui_error "Token lacks the write scope. Grant it in the panel (Perfil > API Keys, tick servers:write/sites:write) or create a key with them."
@@ -13944,7 +14281,7 @@ plak_panel_write_call() {
             ;;
         503)
             case "$path" in
-                /api/v1/billing/purchase-requests*)
+                */billing/purchase-requests*)
                     plak_ui_error "$(plak_connect_json_get "$PLAK_HTTP_BODY" "message")"
                     plak_ui_error "The purchase outcome is ambiguous. Do not create a new purchase; re-run the same buy-server command or check 'plak panel purchase-request <id>'."
                     ;;
@@ -14024,17 +14361,18 @@ plak_panel_providers() {
     for a in "$@"; do case "$a" in --json) json=1 ;; esac; done
 
     # The legacy /api/v1/providers contract is retired on current panels.
-    # Keep one attempt for older panels, then derive the same references
-    # (provider, region, plan) from the live offers catalog.
-    local legacy_err
-    legacy_err=$(mktemp) || return 1
-    if plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/providers" 2>"$legacy_err"; then
-        rm -f "$legacy_err"
-        if [ "$json" -eq 1 ]; then
-            printf '%s\n' "$PLAK_PANEL_JSON"
-            return 0
-        fi
-        PLAK_JSON_DOC="$PLAK_PANEL_JSON" python3 -c '
+    # Keep one attempt for older personal panels; shared accounts have no
+    # providers route, so derive references from their offers catalog only.
+    if ! plak_panel_has_account; then
+        local legacy_err
+        legacy_err=$(mktemp) || return 1
+        if plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/providers" 2>"$legacy_err"; then
+            rm -f "$legacy_err"
+            if [ "$json" -eq 1 ]; then
+                printf '%s\n' "$PLAK_PANEL_JSON"
+                return 0
+            fi
+            PLAK_JSON_DOC="$PLAK_PANEL_JSON" python3 -c '
 import json, os
 provs = json.loads(os.environ["PLAK_JSON_DOC"]).get("data", [])
 if not provs:
@@ -14046,15 +14384,16 @@ for p in provs:
     for pl in p.get("plans", []):
         print("  plan   %s: %s" % (pl.get("id"), pl.get("label")))
 ' 2>/dev/null || plak_ui_error "Invalid providers response."
-        return 0
-    fi
-    if [ "${PLAK_HTTP_STATUS:-}" != "404" ]; then
-        cat "$legacy_err" >&2
+            return 0
+        fi
+        if [ "${PLAK_HTTP_STATUS:-}" != "404" ]; then
+            cat "$legacy_err" >&2
+            rm -f "$legacy_err"
+            return 1
+        fi
         rm -f "$legacy_err"
-        return 1
+        echo "The legacy /api/v1/providers endpoint is retired on this panel; deriving provider/region/plan references from 'plak panel offers'." >&2
     fi
-    rm -f "$legacy_err"
-    echo "The legacy /api/v1/providers endpoint is retired on this panel; deriving provider/region/plan references from 'plak panel offers'." >&2
 
     plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/billing/offers" || return 1
     printf '%s' "$PLAK_PANEL_JSON" | PLAK_JSON="$json" python3 -c '
@@ -14124,6 +14463,7 @@ plak_panel_purchases_ensure() {
 plak_panel_purchase_fingerprint() {
     PLAK_FP_PANEL="$1" PLAK_FP_USER="$2" PLAK_FP_OFFER="$3" PLAK_FP_REGION="$4" \
     PLAK_FP_NAME="$5" PLAK_FP_OS="${6:-}" PLAK_FP_DB="${7:-}" PLAK_FP_PHP="${8:-}" \
+    PLAK_FP_ACCOUNT="${9:-}" \
     python3 -c '
 import hashlib, os
 values = [
@@ -14136,6 +14476,10 @@ values = [
 extra = [os.environ.get("PLAK_FP_OS", ""), os.environ.get("PLAK_FP_DB", ""), os.environ.get("PLAK_FP_PHP", "")]
 if any(extra):
     values.extend(extra)
+# Append only for shared accounts so existing personal records still resume.
+account = os.environ.get("PLAK_FP_ACCOUNT", "")
+if account:
+    values.append("account:" + account)
 print(hashlib.sha256("|".join(values).encode("utf-8")).hexdigest())
 '
 }
@@ -14185,15 +14529,20 @@ plak_panel_purchase_record_by_request() {
     local request_id="$1" file
     file=$(plak_panel_purchases_file)
     [ -f "$file" ] || return 0
-    PLAK_FILE="$file" PLAK_REQUEST_ID="$request_id" python3 -c '
+    PLAK_FILE="$file" PLAK_REQUEST_ID="$request_id" PLAK_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}" python3 -c '
 import json, os, sys
 try:
     with open(os.environ["PLAK_FILE"], encoding="utf-8") as fh:
         doc = json.load(fh)
 except Exception:
     raise SystemExit(0)
+want = os.environ.get("PLAK_ACCOUNT_ID", "")
 for rec in (doc.get("requests") or {}).values():
-    if isinstance(rec, dict) and str(rec.get("request_id")) == str(os.environ["PLAK_REQUEST_ID"]):
+    if not isinstance(rec, dict) or str(rec.get("request_id")) != str(os.environ["PLAK_REQUEST_ID"]):
+        continue
+    rec_account = rec.get("account_id")
+    rec_account = "" if rec_account in (None, "") else str(rec_account)
+    if rec_account == want:
         print(json.dumps(rec, sort_keys=True))
         break
 '
@@ -14204,11 +14553,11 @@ for rec in (doc.get("requests") or {}).values():
 # after changing --os/--database/--php.
 plak_panel_purchase_different_config() {
     local panel="$1" user="$2" offer="$3" region="$4" name="$5"
-    local want_os="$6" want_db="$7" want_php="$8" file
+    local want_os="$6" want_db="$7" want_php="$8" account="${9:-}" file
     file=$(plak_panel_purchases_file)
     [ -f "$file" ] || return 0
     PLAK_FILE="$file" PLAK_PANEL_URL="$panel" PLAK_USER_ID="$user" \
-    PLAK_OFFER_ID="$offer" PLAK_REGION_ID="$region" PLAK_NAME="$name" \
+    PLAK_OFFER_ID="$offer" PLAK_REGION_ID="$region" PLAK_NAME="$name" PLAK_ACCOUNT_ID="$account" \
     PLAK_WANT_OS="$want_os" PLAK_WANT_DB="$want_db" PLAK_WANT_PHP="$want_php" \
     python3 -c '
 import json, os
@@ -14225,10 +14574,14 @@ want = (
     norm(os.environ.get("PLAK_WANT_DB"), "mysql"),
     norm(os.environ.get("PLAK_WANT_PHP"), "8.4"),
 )
+want_account = os.environ.get("PLAK_ACCOUNT_ID", "")
 for rec in (doc.get("requests") or {}).values():
     if not isinstance(rec, dict):
         continue
-    if (str(rec.get("panel_url") or "") != os.environ["PLAK_PANEL_URL"]
+    rec_account = rec.get("account_id")
+    rec_account = "" if rec_account in (None, "") else str(rec_account)
+    if (rec_account != want_account
+            or str(rec.get("panel_url") or "") != os.environ["PLAK_PANEL_URL"]
             or str(rec.get("user_id") or "") != os.environ["PLAK_USER_ID"]
             or str(rec.get("offer_id") or "") != os.environ["PLAK_OFFER_ID"]
             or str(rec.get("region_id") or "") != os.environ["PLAK_REGION_ID"]
@@ -14255,6 +14608,7 @@ plak_panel_purchase_store() {
     PLAK_OFFER_ID="$offer" PLAK_REGION_ID="$region" PLAK_NAME="$name" \
     PLAK_IDEM="$key" PLAK_REQUEST_ID="$request_id" PLAK_STATUS="$status" \
     PLAK_APPROVAL="$approval" PLAK_EXPIRES="$expires" PLAK_CREATED="$created" \
+    PLAK_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}" PLAK_DETAIL="${PLAK_PURCHASE_DETAIL:-}" \
     PLAK_OS="${PLAK_PURCHASE_OS:-}" PLAK_DB="${PLAK_PURCHASE_DB:-}" PLAK_PHP="${PLAK_PURCHASE_PHP:-}" \
     python3 -c '
 import datetime, json, os, tempfile
@@ -14281,6 +14635,7 @@ def integer(name, fallback=None):
 record = {
     "panel_url": field("PLAK_PANEL_URL", existing.get("panel_url")),
     "user_id": field("PLAK_USER_ID", existing.get("user_id")),
+    "account_id": integer("PLAK_ACCOUNT_ID", existing.get("account_id")),
     "offer_id": integer("PLAK_OFFER_ID", existing.get("offer_id")),
     "region_id": integer("PLAK_REGION_ID", existing.get("region_id")),
     "name": field("PLAK_NAME", existing.get("name")),
@@ -14291,6 +14646,7 @@ record = {
     "request_id": integer("PLAK_REQUEST_ID", existing.get("request_id")),
     "status": field("PLAK_STATUS", existing.get("status") or "submitting"),
     "approval_url": field("PLAK_APPROVAL", existing.get("approval_url")),
+    "detail_url": field("PLAK_DETAIL", existing.get("detail_url")),
     "expires_at": field("PLAK_EXPIRES", existing.get("expires_at")),
     "created_at": field("PLAK_CREATED", existing.get("created_at") or now),
     "updated_at": now,
@@ -14315,6 +14671,7 @@ plak_panel_purchase_update_by_request() {
     [ -f "$file" ] || return 0
     PLAK_FILE="$file" PLAK_REQUEST_ID="$request_id" PLAK_STATUS="$status" \
     PLAK_APPROVAL="$approval" PLAK_EXPIRES="$expires" \
+    PLAK_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}" PLAK_DETAIL="${PLAK_PURCHASE_DETAIL:-}" \
     PLAK_OS="${PLAK_PURCHASE_OS:-}" PLAK_DB="${PLAK_PURCHASE_DB:-}" PLAK_PHP="${PLAK_PURCHASE_PHP:-}" \
     python3 -c '
 import datetime, json, os, tempfile
@@ -14326,12 +14683,19 @@ except Exception:
     raise SystemExit(0)
 changed = False
 now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+want_account = os.environ.get("PLAK_ACCOUNT_ID", "")
 for rec in (doc.get("requests") or {}).values():
     if not isinstance(rec, dict) or str(rec.get("request_id")) != str(os.environ["PLAK_REQUEST_ID"]):
+        continue
+    rec_account = rec.get("account_id")
+    rec_account = "" if rec_account in (None, "") else str(rec_account)
+    if rec_account != want_account:
         continue
     rec["status"] = os.environ.get("PLAK_STATUS") or rec.get("status") or "unknown"
     if os.environ.get("PLAK_APPROVAL"):
         rec["approval_url"] = os.environ["PLAK_APPROVAL"]
+    if os.environ.get("PLAK_DETAIL"):
+        rec["detail_url"] = os.environ["PLAK_DETAIL"]
     if os.environ.get("PLAK_EXPIRES"):
         rec["expires_at"] = os.environ["PLAK_EXPIRES"]
     for key, env_name in (("os_type", "PLAK_OS"), ("database_type", "PLAK_DB"), ("php_version", "PLAK_PHP")):
@@ -14360,7 +14724,8 @@ plak_panel_purchase_json() {
     PLAK_EXPIRED="${7:-0}" PLAK_TIMED_OUT="${8:-0}" PLAK_AMBIGUOUS="${9:-0}" \
     PLAK_INTERRUPTED="${10:-0}" PLAK_RESUME="${PLAK_PURCHASE_RESUME:-}" \
     PLAK_CONFIG_OS="${PLAK_PURCHASE_OS:-}" PLAK_CONFIG_DB="${PLAK_PURCHASE_DB:-}" \
-    PLAK_CONFIG_PHP="${PLAK_PURCHASE_PHP:-}" python3 -c '
+    PLAK_CONFIG_PHP="${PLAK_PURCHASE_PHP:-}" PLAK_DETAIL="${PLAK_PURCHASE_DETAIL:-}" \
+    PLAK_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}" python3 -c '
 import json, os
 def nz(name):
     value = os.environ.get(name, "")
@@ -14372,11 +14737,14 @@ out = {
     "request_id": int(os.environ["PLAK_REQUEST_ID"]),
     "status": status,
     "approval_url": nz("PLAK_APPROVAL"),
+    "detail_url": nz("PLAK_DETAIL"),
     "expires_at": nz("PLAK_EXPIRES"),
     "created_at": nz("PLAK_CREATED"),
     "resumed": flag("PLAK_RESUMED"),
     "approval_required": status in ("pending_approval", "approved", "checkout_open"),
 }
+if os.environ.get("PLAK_ACCOUNT_ID"):
+    out["account_id"] = int(os.environ["PLAK_ACCOUNT_ID"])
 configuration = {}
 for key, env_name in (("os_type", "PLAK_CONFIG_OS"), ("database_type", "PLAK_CONFIG_DB"), ("php_version", "PLAK_CONFIG_PHP")):
     value = os.environ.get(env_name, "")
@@ -14414,13 +14782,29 @@ plak_panel_purchase_print() {
     else
         echo "Purchase request #$request_id:"
     fi
+    local where_suffix=""
+    if plak_panel_has_account; then
+        where_suffix=" --account $PLAK_PANEL_ACCOUNT_ID"
+    fi
     case "$status" in
-        pending_approval) echo "Status: pending approval. The account holder must approve it in the browser." ;;
+        pending_approval)
+            if plak_panel_has_account; then
+                echo "Status: pending approval. The organization owner must review, approve and pay in the panel."
+            else
+                echo "Status: pending approval. The account holder must approve it in the browser."
+            fi
+            ;;
         approved) echo "Status: approved. Waiting for payment/checkout." ;;
-        checkout_open) echo "Status: checkout open. The account holder must finish payment in the browser." ;;
+        checkout_open)
+            if plak_panel_has_account; then
+                echo "Status: checkout open. The organization owner must finish payment in the panel."
+            else
+                echo "Status: checkout open. The account holder must finish payment in the browser."
+            fi
+            ;;
         paid) echo "Status: paid. Waiting for provisioning." ;;
         provisioning) echo "Status: provisioning." ;;
-        fulfilled) echo "Status: fulfilled. The server was provisioned; run 'plak panel servers' to find it." ;;
+        fulfilled) echo "Status: fulfilled. The server was provisioned; run 'plak panel servers$where_suffix' to find it." ;;
         failed) echo "Status: failed. Do not retry the purchase blindly; check the panel/support." ;;
         cancelled) echo "Status: cancelled." ;;
         manual_review) echo "Status: manual review required. Contact support; the CLI cannot bypass it." ;;
@@ -14444,7 +14828,14 @@ plak_panel_purchase_print() {
     fi
     case "$status" in
         pending_approval|approved|checkout_open)
-            if [ -n "$approval" ]; then
+            if plak_panel_has_account; then
+                echo "The organization owner approves and pays in the panel. Members cannot approve, pay, or receive checkout, invoice, card or Polar portal access."
+                if [ -n "${PLAK_PURCHASE_DETAIL:-}" ]; then
+                    echo "Request detail: ${PLAK_PURCHASE_DETAIL}"
+                elif [ "${PLAK_PURCHASE_NO_DETAIL:-0}" = "1" ]; then
+                    echo "This token cannot read the request status; keep request #$request_id and ask the owner to review it."
+                fi
+            elif [ -n "$approval" ]; then
                 echo "Open this internal approval URL in an authenticated browser as the account holder:"
                 echo "  $approval"
                 echo "The CLI cannot approve or pay."
@@ -14481,8 +14872,17 @@ plak_panel_purchase_poll() {
     local timed_out=0 ambiguous=0 interrupted=0 failures=0 delay=0 remaining=0
     PLAK_PURCHASE_PROGRESS=0
     PLAK_PURCHASE_RESUME="plak panel purchase-request $request_id --wait $wait_secs --poll $poll_secs"
+    plak_panel_has_account && PLAK_PURCHASE_RESUME="$PLAK_PURCHASE_RESUME --account $PLAK_PANEL_ACCOUNT_ID"
+    local poll_url="$PLAK_PANEL_URL_OUT/api/v1/billing/purchase-requests/$request_id"
+    if plak_panel_has_account && [ -n "${PLAK_PURCHASE_DETAIL:-}" ]; then
+        case "$PLAK_PURCHASE_DETAIL" in
+            "$PLAK_PANEL_URL_OUT/api/v1/accounts/$PLAK_PANEL_ACCOUNT_ID/"*)
+                poll_url="$PLAK_PURCHASE_DETAIL"
+                ;;
+        esac
+    fi
     while :; do
-        if ! plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/billing/purchase-requests/$request_id"; then
+        if ! plak_panel_get "$poll_url"; then
             # Auth/404/rate-limit errors are definitive: retrying cannot fix
             # them. Network failures, timeouts and 5xx are transient.
             if [ "${PLAK_PANEL_RETRYABLE:-0}" != "1" ]; then
@@ -14525,6 +14925,9 @@ plak_panel_purchase_poll() {
         failures=0
         status=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.status")
         approval=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.approval_url")
+        local detail
+        detail=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.detail_url")
+        [ -n "$detail" ] && PLAK_PURCHASE_DETAIL="$detail"
         expires=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.expires_at")
         created=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.created_at")
         local cfg_os cfg_db cfg_php
@@ -14758,12 +15161,18 @@ plak_panel_buy_server() {
     PLAK_PURCHASE_OS="$os"
     PLAK_PURCHASE_DB="$database"
     PLAK_PURCHASE_PHP="$php"
+    PLAK_PURCHASE_DETAIL=""
+    PLAK_PURCHASE_NO_DETAIL=0
     if [ -n "$idem_flag" ]; then
         [ "${#idem_flag}" -le 120 ] || { plak_ui_error "Invalid --idempotency-key: maximum 120 characters."; return 1; }
     fi
     # --yes is accepted for interface symmetry but never authorizes a purchase.
     if [ "$yes" -eq 1 ] && [ "$json" -eq 0 ]; then
-        echo "Note: --yes does not approve or pay; the account holder must open the approval URL."
+        if plak_panel_has_account; then
+            echo "Note: --yes does not approve or pay; the organization owner must review and pay in the panel."
+        else
+            echo "Note: --yes does not approve or pay; the account holder must open the approval URL."
+        fi
     fi
 
     local user_id
@@ -14773,7 +15182,7 @@ plak_panel_buy_server() {
     # A different runtime configuration is a different purchase. Never reuse
     # the previous request/credentials silently; refuse while it is still open.
     local conflicting
-    if ! conflicting=$(plak_panel_purchase_different_config "$PLAK_PANEL_URL_OUT" "$user_id" "$offer" "$region" "$name" "$os" "$database" "$php"); then
+    if ! conflicting=$(plak_panel_purchase_different_config "$PLAK_PANEL_URL_OUT" "$user_id" "$offer" "$region" "$name" "$os" "$database" "$php" "$PLAK_PANEL_ACCOUNT_ID"); then
         plak_ui_error "Cannot read the local purchase state. Refusing to create a purchase; repair or remove '$(plak_panel_purchases_file)'."
         return 1
     fi
@@ -14811,9 +15220,9 @@ plak_panel_buy_server() {
     if [ "$os" != "ubuntu-24-04-lts" ] || [ "$database" != "mysql" ] || [ "$php" != "8.4" ]; then
         fp_os="$os"; fp_db="$database"; fp_php="$php"
     fi
-    fp=$(plak_panel_purchase_fingerprint "$PLAK_PANEL_URL_OUT" "$user_id" "$offer" "$region" "$name" "$fp_os" "$fp_db" "$fp_php") || return 1
+    fp=$(plak_panel_purchase_fingerprint "$PLAK_PANEL_URL_OUT" "$user_id" "$offer" "$region" "$name" "$fp_os" "$fp_db" "$fp_php" "$PLAK_PANEL_ACCOUNT_ID") || return 1
 
-    local record key="" req_id="" status="" approval="" expires="" created=""
+    local record key="" req_id="" status="" approval="" detail="" expires="" created=""
     if ! record=$(plak_panel_purchase_record "$fp"); then
         plak_ui_error "Cannot read the local purchase state. Refusing to create a purchase; repair or remove '$(plak_panel_purchases_file)'."
         return 1
@@ -14823,6 +15232,7 @@ plak_panel_buy_server() {
         req_id=$(plak_connect_json_get "$record" "request_id")
         status=$(plak_connect_json_get "$record" "status")
         approval=$(plak_connect_json_get "$record" "approval_url")
+        detail=$(plak_connect_json_get "$record" "detail_url")
         expires=$(plak_connect_json_get "$record" "expires_at")
         created=$(plak_connect_json_get "$record" "created_at")
         local rec_os rec_db rec_php
@@ -14832,6 +15242,7 @@ plak_panel_buy_server() {
         [ -n "$rec_os" ] && PLAK_PURCHASE_OS="$rec_os"
         [ -n "$rec_db" ] && PLAK_PURCHASE_DB="$rec_db"
         [ -n "$rec_php" ] && PLAK_PURCHASE_PHP="$rec_php"
+        [ -n "$detail" ] && PLAK_PURCHASE_DETAIL="$detail"
         if [ "$new" -eq 1 ]; then
             local existing_expired
             existing_expired=$(plak_panel_purchase_expired "$expires")
@@ -14862,9 +15273,15 @@ plak_panel_buy_server() {
                     return 1
                     ;;
             esac
-            key=""; req_id=""; status=""; approval=""; expires=""; created=""
+            key=""; req_id=""; status=""; approval=""; detail=""; expires=""; created=""
         elif [ -n "$req_id" ]; then
-            # A known request is never re-POSTed. Resolve its current state.
+            # A known request is never re-POSTed. Resolve its current state
+            # when this token can read it; otherwise keep the last local state.
+            if plak_panel_has_account && [ -z "$detail" ]; then
+                PLAK_PURCHASE_NO_DETAIL=1
+                plak_panel_purchase_emit "$req_id" "$status" "$approval" "$expires" "$created" 0 0 0 1 created "$json"
+                return 0
+            fi
             plak_panel_purchase_poll "$req_id" "$wait_secs" "$poll_secs" "$json" 1 created \
                 "$status" "$approval" "$expires" "$created"
             return $?
@@ -14921,8 +15338,17 @@ print(json.dumps({
     req_id=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.id")
     status=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.status")
     approval=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.approval_url")
+    detail=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.detail_url")
     expires=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.expires_at")
     created=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.created_at")
+    if plak_panel_has_account; then
+        # The shared receipt may be only {id} (+ detail_url when the member
+        # can read requests). A new shared request starts pending approval.
+        [ -n "$status" ] || status="pending_approval"
+        [ -n "$detail" ] || detail=""
+        PLAK_PURCHASE_DETAIL="$detail"
+        [ -n "$detail" ] || PLAK_PURCHASE_NO_DETAIL=1
+    fi
     local cfg_os cfg_db cfg_php
     cfg_os=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.configuration.os_type")
     cfg_db=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.configuration.database_type")
@@ -14937,6 +15363,12 @@ print(json.dumps({
     esac
     plak_panel_purchase_store "$fp" "$PLAK_PANEL_URL_OUT" "$user_id" "$offer" "$region" "$name" \
         "$key" "$req_id" "$status" "$approval" "$expires" "$created" || return 1
+    if plak_panel_has_account && [ -z "$detail" ]; then
+        # No requests.viewOwn: the receipt is still a successful request.
+        # Never probe another endpoint to guess its state.
+        plak_panel_purchase_emit "$req_id" "$status" "$approval" "$expires" "$created" 0 0 0 0 created "$json"
+        return 0
+    fi
     if [ "$wait_secs" -gt 0 ]; then
         plak_panel_purchase_poll "$req_id" "$wait_secs" "$poll_secs" "$json" 0 created \
             "$status" "$approval" "$expires" "$created"
@@ -14973,11 +15405,14 @@ plak_panel_purchase_request() {
     PLAK_PURCHASE_OS=""
     PLAK_PURCHASE_DB=""
     PLAK_PURCHASE_PHP=""
+    PLAK_PURCHASE_DETAIL=""
+    PLAK_PURCHASE_NO_DETAIL=0
     local record="" status="" approval="" expires="" created=""
     record=$(plak_panel_purchase_record_by_request "$request_id")
     if [ -n "$record" ]; then
         status=$(plak_connect_json_get "$record" "status")
         approval=$(plak_connect_json_get "$record" "approval_url")
+        PLAK_PURCHASE_DETAIL=$(plak_connect_json_get "$record" "detail_url")
         expires=$(plak_connect_json_get "$record" "expires_at")
         created=$(plak_connect_json_get "$record" "created_at")
         PLAK_PURCHASE_OS=$(plak_connect_json_get "$record" "os_type")
@@ -14996,13 +15431,15 @@ plak_panel_purchases() {
             *) plak_ui_error "Unknown flag: $1"; return 1 ;;
         esac
     done
-    local file
+    local file scope_text
     file=$(plak_panel_purchases_file)
+    scope_text=""
+    plak_panel_has_account && scope_text=" for $(plak_panel_account_text)"
     if [ ! -f "$file" ]; then
-        if [ "$json" -eq 1 ]; then printf '{"data":[]}\n'; else echo "No purchase requests recorded on this machine."; fi
+        if [ "$json" -eq 1 ]; then printf '{"data":[]}\n'; else echo "No purchase requests recorded on this machine$scope_text."; fi
         return 0
     fi
-    PLAK_FILE="$file" PLAK_JSON="$json" python3 -c '
+    PLAK_FILE="$file" PLAK_JSON="$json" PLAK_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}" python3 -c '
 import datetime, json, os, sys
 path = os.environ["PLAK_FILE"]
 try:
@@ -15011,9 +15448,14 @@ try:
 except Exception as exc:
     print("Cannot read %s: %s" % (path, exc), file=sys.stderr)
     raise SystemExit(2)
+want_account = os.environ.get("PLAK_ACCOUNT_ID", "")
 items = []
 for rec in (doc.get("requests") or {}).values():
     if not isinstance(rec, dict):
+        continue
+    rec_account = rec.get("account_id")
+    rec_account = "" if rec_account in (None, "") else str(rec_account)
+    if rec_account != want_account:
         continue
     expires = rec.get("expires_at")
     expired = False
@@ -15029,6 +15471,7 @@ for rec in (doc.get("requests") or {}).values():
         "request_id": rec.get("request_id"),
         "status": rec.get("status"),
         "name": rec.get("name"),
+        "account_id": rec.get("account_id"),
         "offer_id": rec.get("offer_id"),
         "region_id": rec.get("region_id"),
         "configuration": {
@@ -15037,6 +15480,7 @@ for rec in (doc.get("requests") or {}).values():
             "php_version": rec.get("php_version") or "8.4",
         },
         "approval_url": rec.get("approval_url"),
+        "detail_url": rec.get("detail_url"),
         "expires_at": expires,
         "created_at": rec.get("created_at"),
         "updated_at": rec.get("updated_at"),
@@ -15047,7 +15491,7 @@ if os.environ.get("PLAK_JSON") == "1":
     print(json.dumps({"data": items}, sort_keys=True))
 else:
     if not items:
-        print("No purchase requests recorded on this machine.")
+        print("No purchase requests recorded on this machine%s." % (" for this account" if os.environ.get("PLAK_ACCOUNT_ID") else ""))
     else:
         print("%-8s %-20s %-20s %-8s %-8s %s" % ("REQUEST", "STATUS", "NAME", "OFFER", "REGION", "UPDATED"))
         for item in items:
@@ -15061,11 +15505,12 @@ else:
                 (item.get("updated_at") or "-")[:19],
             ))
         print("")
-        print("Use plak panel purchase-request with the id to refresh one. Approval URLs are internal to the panel.")
+        print("Use plak panel purchase-request with the id to refresh one. Approval/detail URLs are internal to the panel.")
 '
 }
 
 plak_panel_create_server() {
+    plak_panel_require_personal "panel create-server" || return 1
     local name="" provider="" region="" plan="" database="mysql" php="8.4" os="" wait_secs=600 poll_secs=15 json=0
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -15122,25 +15567,44 @@ plak_panel_delete_server() {
         case "$1" in --yes|-y) yes=1; shift 1 ;; --json) json=1; shift 1 ;; -*) plak_ui_error "Unknown flag: $1"; return 1 ;; *) sel="$1"; shift 1 ;; esac
     done
     [ -n "$sel" ] || { plak_ui_error "Usage: plak panel delete-server <id|name> [--yes]"; return 1; }
-    local id
+    local id body=""
     id=$(plak_panel_resolve_server "$sel") || return 1
+    if plak_panel_has_account; then
+        # The shared route requires the reviewed impact token, not a bare delete.
+        plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/servers/$id/deletion" || return 1
+        local pname pconfirmation
+        pname=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.server.name")
+        pconfirmation=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.confirmation")
+        [ -n "$pname" ] && [ -n "$pconfirmation" ] || {
+            plak_ui_error "The panel did not return a deletion review for server $id. Nothing was deleted; this command does not retry in another account."
+            return 1
+        }
+        body=$(PLAK_N="$pname" PLAK_C="$pconfirmation" python3 -c '
+import json, os
+print(json.dumps({"name": os.environ["PLAK_N"], "confirmation": os.environ["PLAK_C"]}))
+')
+    fi
     plak_panel_write_confirm "Delete panel server '$sel' (id $id)? Paid servers are scheduled for the end of the paid period instead of immediate deletion." "$yes" || return 1
-    plak_panel_write_call DELETE "/api/v1/servers/$id" || return 1
-    local deleted scheduled task_id message
+    plak_panel_write_call DELETE "/api/v1/servers/$id" "$body" || return 1
+    local deleted scheduled pending task_id message
     deleted=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.deleted")
     scheduled=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.scheduled")
+    pending=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.pending")
     task_id=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.task_id")
     message=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.message")
     case "$deleted" in true|True|1) deleted=true ;; *) deleted=false ;; esac
     case "$scheduled" in true|True|1) scheduled=true ;; *) scheduled=false ;; esac
+    case "$pending" in true|True|1) pending=true ;; *) pending=false ;; esac
     if [ "$json" -eq 1 ]; then
-        printf '{"deleted":%s,"scheduled":%s,"id":%s,"task_id":%s,"message":%s}\n'             "$deleted" "$scheduled" "$id"             "$(if [ -n "$task_id" ]; then printf '%s' "$task_id"; else printf 'null'; fi)"             "$(plak_json_string "$message")"
+        printf '{"deleted":%s,"scheduled":%s,"pending":%s,"id":%s,"task_id":%s,"message":%s}\n'             "$deleted" "$scheduled" "$pending" "$id"             "$(if [ -n "$task_id" ]; then printf '%s' "$task_id"; else printf 'null'; fi)"             "$(plak_json_string "$message")"
         return 0
     fi
     if [ -n "$message" ]; then
         plak_ui_success "$message"
     elif [ "$scheduled" = "true" ]; then
         plak_ui_success "Server $id deletion is scheduled for the end of the paid period."
+    elif [ "$pending" = "true" ]; then
+        plak_ui_success "Server $id deletion is pending provider reconciliation."
     else
         plak_ui_success "Server $id deleted (remote removal best-effort, see panel)."
     fi
@@ -15208,7 +15672,7 @@ plak_panel_delete_site() {
         case "$1" in --yes|-y) yes=1; shift 1 ;; --json) json=1; shift 1 ;; -*) plak_ui_error "Unknown flag: $1"; return 1 ;; *) sel="$1"; shift 1 ;; esac
     done
     [ -n "$sel" ] || { plak_ui_error "Usage: plak panel delete-site <id|domain> [--yes]"; return 1; }
-    local id="$sel"
+    local id="$sel" body=""
     if [[ ! "$sel" =~ ^[0-9]+$ ]]; then
         plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/sites?page=1&per_page=100" || return 1
         id=$(PLAK_JSON_DOC="$PLAK_PANEL_JSON" PLAK_SEL="$sel" python3 -c '
@@ -15220,8 +15684,22 @@ for item in json.loads(os.environ["PLAK_JSON_DOC"]).get("data", []):
 ' 2>/dev/null)
         [ -n "$id" ] || { plak_ui_error "No site '$sel' on this account."; return 1; }
     fi
+    if plak_panel_has_account; then
+        plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/sites/$id/deletion" || return 1
+        local pdomain pconfirmation
+        pdomain=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.site.domain")
+        pconfirmation=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.confirmation")
+        [ -n "$pdomain" ] && [ -n "$pconfirmation" ] || {
+            plak_ui_error "The panel did not return a deletion review for site $id. Nothing was deleted; this command does not retry in another account."
+            return 1
+        }
+        body=$(PLAK_D="$pdomain" PLAK_C="$pconfirmation" python3 -c '
+import json, os
+print(json.dumps({"domain": os.environ["PLAK_D"], "confirmation": os.environ["PLAK_C"]}))
+')
+    fi
     plak_panel_write_confirm "Delete panel site '$sel' (id $id)? This cannot be undone." "$yes" || return 1
-    plak_panel_write_call DELETE "/api/v1/sites/$id" || return 1
+    plak_panel_write_call DELETE "/api/v1/sites/$id" "$body" || return 1
     [ "$json" -eq 1 ] && printf '{"deleted":true,"id":%s}\n' "$id" || plak_ui_success "Site $id deleted."
 }
 

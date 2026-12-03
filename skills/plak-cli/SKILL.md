@@ -1,6 +1,6 @@
 ---
 name: plak-cli
-description: "Use when working with Plak CLI: local WordPress/static sites, the https://plak.localhost dashboard, install/status/service workflows, database backups, pull/push migrations, /etc/hosts entries, SSH remotes with site bindings, SSH keys, Plak Connect and panel sites/servers/sandboxes, server offers and purchase requests, lookup.plak.io WHOIS/DNS/audits, sandbox.plak.io disposable sites (public 24h or panel-linked), or Plak release/Homebrew maintenance."
+description: "Use when working with Plak CLI: local WordPress/static sites, the https://plak.localhost dashboard, install/status/service workflows, database backups, pull/push migrations, /etc/hosts entries, SSH remotes with site bindings, SSH keys, Plak Connect and personal or shared panel sites/servers/sandboxes (--account), server offers and purchase requests, lookup.plak.io WHOIS/DNS/audits, sandbox.plak.io disposable sites (public 24h or panel-linked), or Plak release/Homebrew maintenance."
 ---
 
 # Plak CLI
@@ -23,7 +23,8 @@ Use Plak for local developer workflows around:
 - Plak uses FrankenPHP as the Caddy server. Do not install or require a separate `caddy` binary unless the user explicitly asks.
 - Plak site state lives under `~/Plak`; sites live under `~/Plak/Sites`.
 - The compiled distributable is `plak.sh`; source files are `main`, `shared/`, and `commands/`.
-- Panel purchases only create a request; the account holder approves/pays in the browser. Never approve or pay, open a Polar checkout with agent credentials, ask for card data, or treat `--yes` as financial approval.
+- Panel purchases only create a request; the account holder approves/pays in the browser. In a shared account (`--account ID`) the invited member requests and the organization owner approves/pays in the panel. Never approve or pay, open a Polar checkout with agent credentials, ask for card data, or treat `--yes` as financial approval.
+- `--account ID` is explicit and never inferred. It uses `/api/v1/accounts/{id}`; without it the personal workspace is kept. Discover ids with `plak panel accounts` (global read, `user:read`) instead of guessing. A `403`, `404` or unsupported shared route stops the command, and must never be retried in another account or the personal workspace.
 - On current panels, pairing defaults to `user:read` + `ssh:authorize` + `sandboxes:read`/`sandboxes:write`. `plak connect --billing` requests `billing:request`; the panel/holder can deny it. Verify `billing_granted` before claiming the machine can buy, and use `plak connect status` to check the granted scopes.
 - Never expose tokens, idempotency keys, Polar/checkout/customer-portal URLs in output, logs or commits. A paid-server deletion is scheduled for the end of the paid period, not immediate.
 - `plak lookup` uses the public `lookup.plak.io` API without auth. Domains are sent to that service and are subject to its IP rate limits; never send credentials. On `429`, honor `Retry-After`.
@@ -298,18 +299,29 @@ paste an API key into chat: they run the manual command themselves. Dev behind
 Cloudflare Access needs `PLAK_CF_ACCESS_TOKEN` (service token, different from
 the Plak API key).
 
-**Panel resources (connected account only)**:
-`plak panel sites [--all] [--json]`, `plak panel site <id|domain>`,
-`plak panel servers [--all] [--json]`, `plak panel server <id|name>`.
-Never mixed with local sites (`plak list`); the saved token is never sent
-to another origin.
-**Panel linking**: `plak panel link <panel-site> <local-site>` authorizes
-one local public key (`ssh:authorize`), verifies SSH + WP path, binds an
-SSH remote and records `.panel-link` (no secrets). Wrong paths never bind;
-SSH authorizations outlive API keys (remove in panel Servers > SSH keys).
+**Panel resources (personal by default, shared with `--account`)**:
+`plak panel accounts [--json]` lists the personal workspace and active shared
+organizations (`id`, `name`, `role`, `personal`). It is a global read and does
+not accept `--account`. Then `plak panel sites [--account ID] [--all]
+[--json]`, `plak panel site <id|domain> [--account ID]`,
+`plak panel servers ...`, `plak panel server <id|name> ...`. Personal uses
+`/api/v1/...`; `--account` uses `/api/v1/accounts/{id}/...` for list/detail,
+WordPress, site infra, server operations, permissions, deletions and
+purchases. Name resolution, pagination and status polling stay in the selected
+account. Never mixed with local sites (`plak list`); the saved token is never
+sent to another origin. `create-server` and the legacy `providers` route have
+no shared equivalent; `create-server --account` fails before any request
+(offers are derived from the account catalog).
+**Panel linking**: `plak panel link <panel-site> <local-site> [--account ID]`
+authorizes one local public key (`ssh:authorize`), verifies SSH + WP path,
+binds an SSH remote and records `.panel-link` with `account_id` for shared
+links (no secrets). Shared links use the site-scoped SSH route, so they need
+`sites.connection` + `sshKeys.install`, not `servers.view`. Wrong paths never
+bind; SSH authorizations outlive API keys (remove in panel Servers > SSH
+keys).
 **Panel migration**: `plak push/pull` on linked sites revalidate the panel
-destination first (account/panel/remote/site changes and invalid tokens
-stop with an explanation); manual remotes unchanged.
+destination first (account/panel/remote/site changes, revoked shared access
+and invalid tokens stop with an explanation); manual remotes unchanged.
 **Panel writes (Fase A)**: `providers` (legacy endpoint retired; derived
 from `offers`), `delete-server`, `restart-server`, `create-site`,
 `delete-site` (opt-in scopes `servers:write`/`sites:write`; async creation
@@ -317,41 +329,56 @@ is polled, never false success). `create-server` is legacy: a panel with
 per-server billing answers `servers.purchase_required` and must guide to
 `offers`/`buy-server`, never to a global or comped fallback.
 **Panel purchases (CLI-50/51/52)**:
-- `offers [--provider NAME] [--family KEY] [--region ID|NAME] [--json]`
-  lists the public catalog (free accounts can browse), grouped by offer.
+- `offers [--account ID] [--provider NAME] [--family KEY] [--region ID|NAME]
+  [--json]` lists the catalog (free accounts can browse), grouped by offer.
   The Plak plan is `code`; `plan` is the provider technical label. Family is
-  optional. Needs `user:read`.
-- `buy-server --offer ID --region ID --name N [--os OS] [--database DB]
-  [--php V] [--wait SECS] [--poll SECS] [--json] [--new]` creates a purchase
-  request. Defaults are `ubuntu-24-04-lts`, `mysql` and `8.4`; runtime options
-  are part of the local fingerprint. It sends only offer/region/name/runtime/
-  idempotency key; never a price or Polar ID. Needs `billing:request`.
-- `purchase-request <id> [--wait SECS] [--poll SECS] [--json]` polls one
-  request without creating anything. A single timeout/refused connection/5xx
-  is retried (up to 3 consecutive failures, backoff based on `--poll`); if it
-  really stops, the last known status, the id and a resume command are kept.
-- `purchases [--json]` lists local records with safe fields; it works without
-  a connection and never includes the token or idempotency key.
+  optional. Needs `user:read`; a shared catalog also needs `requests.create`.
+- `buy-server --offer ID --region ID --name N [--account ID] [--os OS]
+  [--database DB] [--php V] [--wait SECS] [--poll SECS] [--json] [--new]`
+  creates a purchase request. Defaults are `ubuntu-24-04-lts`, `mysql` and
+  `8.4`; runtime options are part of the local fingerprint. It sends only
+  offer/region/name/runtime/idempotency key; never a price or Polar ID. Needs
+  `billing:request`. In a shared account the member requests and the owner
+  approves/pays; the receipt may be only `{id}` and `detail_url` (an API URL)
+  appears only with `requests.viewOwn`. Never invent an approval URL for a
+  member.
+- `purchase-request <id> [--account ID] [--wait SECS] [--poll SECS] [--json]`
+  polls one request without creating anything. A single timeout/refused
+  connection/5xx is retried (up to 3 consecutive failures, backoff based on
+  `--poll`); if it really stops, the last known status, the id and a resume
+  command are kept. Shared reads need `requests.viewOwn`.
+- `purchases [--account ID] [--json]` lists local records with safe fields; it
+  works without a connection and never includes the token or idempotency key.
+  `--account` filters to that account; personal and shared records never
+  collide.
 - Use `plak connect --billing` during pairing. Require `billing_granted:true`
   from `plak connect status --json`; if false/null, use a manual API key with
   `billing:request`.
-- The CLI prints only the internal `approval_url`. Give it to the account
-  holder; they approve/pay in the browser. Never approve/pay, open a Polar
-  checkout with agent credentials, ask for card data, or treat `--yes` as
-  financial approval.
-- `--json` includes `request_id`, `status`, `approval_url`, `expires_at`,
-  `created_at`, `resumed`, `approval_required`, and optional `expired`,
+- In the personal flow the CLI prints only the internal `approval_url`. Give
+  it to the account holder; they approve/pay in the browser. In a shared flow
+  give only the request id/detail to the member; the organization owner
+  approves/pays in the panel. Never approve/pay, open a Polar checkout with
+  agent credentials, ask for card data, or treat `--yes` as financial
+  approval.
+- `--json` includes `request_id`, `status`, `approval_url`, `detail_url`,
+  `expires_at`, `created_at`, `resumed`, `approval_required`, optional
+  `account_id` for shared requests, and optional `expired`,
   `timed_out`/`ambiguous`/`interrupted` flags plus `resume_command` when a
   timed-out or interrupted poll must be resumed. It never includes the token,
-  idempotency key, Polar checkout URL or customer portal URL.
+  idempotency key, Polar checkout URL or customer portal URL. `approval_url`
+  is null in the shared flow; `detail_url` is a followable
+  `/api/v1/accounts/{id}/...` URL present only with `requests.viewOwn`.
   `approval_required` is true only for
   `pending_approval`/`approved`/`checkout_open`.
 - Idempotency: the key is persisted before the POST in
   `${PLAK_HOME:-$HOME/.plak}/panel-purchases.json` (dir `700`, file `600`).
-  Re-running with a known request id polls it without a new POST. After a
-  timeout/503, re-run the same command or `purchase-request <id>`; never use a
-  new key. A definitive 409/422 creates no request and marks the local attempt
-  failed. Corrupt local state fails closed.
+  The fingerprint includes the selected account, so personal and shared
+  purchases do not collide. Re-running with a known request id polls it
+  without a new POST when readable; without `requests.viewOwn` it keeps the
+  last local state instead of probing another account. After a timeout/503,
+  re-run the same command or `purchase-request <id>`; never use a new key. A
+  definitive 409/422 creates no request and marks the local attempt failed.
+  Corrupt local state fails closed.
 - `--new` only after a terminal/expired request. Never for `pending_approval`,
   `approved`, `checkout_open`, `paid`, `provisioning`, `submitting`,
   `manual_review` or `provisioning_unknown`.
@@ -374,6 +401,10 @@ plak panel buy-server --offer 12 --region 13 --name web-1 --json
 plak panel buy-server --offer 12 --region 13 --name web-1 --os ubuntu-26-04-lts --database postgresql --php 8.3 --json
 # Give approval_url to the holder, then poll without creating another request:
 plak panel purchase-request 42 --wait 600 --poll 10 --json
+# Shared account: the member requests; the owner approves/pays in the panel.
+plak panel offers --account 7 --json
+plak panel buy-server --account 7 --offer 12 --region 13 --name team-web --json
+plak panel purchase-request 42 --account 7 --json
 ```
 **Panel WordPress (Fase B)**: `wp-overview|wp-themes|wp-plugins`,
 `wp-complete-install|wp-mark-installed|wp-install-wpcli|wp-xmlrpc`,
@@ -498,6 +529,10 @@ bash -n main shared/* shared/site/* commands/* commands/site/* compile.sh instal
   `plak connect --billing` or connect a manual key with `billing:request`.
 - `plak panel offers` needs `user:read`; `buy-server`/`purchase-request` need
   `billing:request`. A 403 names the missing scope.
+- Shared `--account` errors are final for that command: a 403 (missing token
+  scope or organization grant), 404 (not a member, revoked access, wrong id)
+  or unsupported route must not be retried against another account or the
+  personal workspace. Use `plak panel accounts --json` to discover valid ids.
 - Purchase timeout/503: re-run the same command or `purchase-request <id>`;
   never use a new idempotency key. `manual_review`/`provisioning_unknown`:
   stop and check panel/support; do not create another purchase.
