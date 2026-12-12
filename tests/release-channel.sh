@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Stable release channel tests: tag selection, installer, and `plak upgrade`
+# Stable release channel tests: tag selection, installer, and `plak update`
 # with controlled GitHub API and download responses. No real network is used.
 
 set -euo pipefail
@@ -29,7 +29,7 @@ assert_contains() {
 assert_no_temps() {
     local dir="$1" label="$2"
     local found
-    found=$(find "$dir" -name '.plak-install.*' -o -name '.plak-upgrade.*' 2>/dev/null || true)
+    found=$(find "$dir" -name '.plak-install.*' -o -name '.plak-update.*' 2>/dev/null || true)
     [ -z "$found" ] || fail "$label left temporary files: $found"
 }
 
@@ -174,7 +174,7 @@ sed -n '/^# BEGIN plak-release-channel$/,/^# END plak-release-channel$/p' shared
 cmp -s "$tmpdir/install-block" "$tmpdir/shared-block" \
     || fail "install.sh and shared/release stable-channel blocks differ"
 
-if grep -Eq 'mapfile|readarray|declare -A|wait -n|\$\{[A-Za-z_][A-Za-z0-9_]*,,|\$\{[A-Za-z_][A-Za-z0-9_]*\^\^' install.sh shared/release commands/site/upgrade; then
+if grep -Eq 'mapfile|readarray|declare -A|wait -n|\$\{[A-Za-z_][A-Za-z0-9_]*,,|\$\{[A-Za-z_][A-Za-z0-9_]*\^\^' install.sh shared/release commands/site/update; then
     fail "stable channel uses a Bash 4+ construct (macOS ships Bash 3.2)"
 fi
 if grep -Fq 'sort -V' shared/release install.sh; then
@@ -311,6 +311,11 @@ FAKE_CURL_STAT_LOG="$stat_log" run_installer "$install_log" "$current_tags" "$cu
 cmp -s "$current_payload" "$tmpdir/install/plak" || fail "installer installed different bytes"
 assert_eq "755" "$(file_mode "$tmpdir/install/plak")" "installed executable mode"
 assert_contains "$tmpdir/install.out" "Installed Plak to" "installer success message"
+assert_contains "$tmpdir/install.out" "Installing the global Plak agent skill" "installer global skill message"
+[ -f "$tmpdir/home/.agents/skills/plak-cli/SKILL.md" ] \
+    || fail "installer did not install the global skill"
+grep -q '^name: plak-cli$' "$tmpdir/home/.agents/skills/plak-cli/SKILL.md" \
+    || fail "installer global skill has unexpected content"
 assert_contains "$tmpdir/install.out" "is not in your PATH" "installer PATH warning"
 assert_contains "$install_log" "raw.githubusercontent.com/plakio/plak-cli/${current_tag}/plak.sh" "installer tag URL"
 assert_no_main_fallback "$install_log" "installer"
@@ -494,16 +499,22 @@ reset_install_prior
 run_installer "$install_log" "$current_tags" "$current_payload" > "$tmpdir/install.out" 2>&1 \
     || fail "install with third-party temp file failed"
 assert_eq "third-party" "$(cat "$tmpdir/tmp/plak.sh.latest")" "third-party fixed temp file"
-if grep -Fq '/tmp/plak.sh.latest' install.sh commands/site/upgrade plak.sh; then
+if grep -Fq '/tmp/plak.sh.latest' install.sh commands/site/update plak.sh; then
     fail "the fixed /tmp/plak.sh.latest path is still referenced"
 fi
 
-# --- Upgrade ---------------------------------------------------------------
+# --- Update ---------------------------------------------------------------
 old_version="0.4.66"
 old_script="$tmpdir/plak-old.sh"
 sed "s/^PLAK_VERSION=\".*\"/PLAK_VERSION=\"${old_version}\"/" "$current_payload" > "$old_script"
 chmod +x "$old_script"
 assert_eq "plak v${old_version}" "$("$old_script" version)" "old test payload version"
+"$old_script" update --help > "$tmpdir/update-help.out" 2>&1 \
+    || fail "update help failed: $(cat "$tmpdir/update-help.out")"
+assert_contains "$tmpdir/update-help.out" "Usage: plak update" "update help"
+"$old_script" upgrade --help > "$tmpdir/upgrade-help.out" 2>&1 \
+    || fail "upgrade alias help failed: $(cat "$tmpdir/upgrade-help.out")"
+assert_contains "$tmpdir/upgrade-help.out" "Usage: plak update" "upgrade alias help"
 
 reset_upgrade_prior() {
     rm -rf "$tmpdir/upgrade-bin"
@@ -519,7 +530,7 @@ run_upgrade() {
     PLAK_NO_PATH_PRELUDE=1 HOME="$tmpdir/home" TMPDIR="$tmpdir/tmp" \
     FAKE_CURL_LOG="$log" FAKE_TAGS_JSON="$tags" FAKE_PAYLOAD="$payload" \
     FAKE_CURL_MODE="$mode" \
-    "$tmpdir/upgrade-bin/plak" upgrade
+    "$tmpdir/upgrade-bin/plak" update
 }
 
 assert_upgrade_preserved() {
@@ -579,13 +590,17 @@ chmod +x "$tmpdir/fakebin/brew"
 
 # Successful upgrade from an older script to the newest stable tag.
 reset_upgrade_prior
+rm -rf "$tmpdir/home/.agents/skills/plak-cli"
 upgrade_log="$tmpdir/upgrade.log"
 : > "$upgrade_log"
 run_upgrade "$upgrade_log" "$new_tags" "$new_payload" > "$tmpdir/upgrade.out" 2>&1 \
     || fail "upgrade failed: $(cat "$tmpdir/upgrade.out")"
+assert_contains "$tmpdir/upgrade.out" "Installing the global Plak agent skill" "update global skill message"
+[ -f "$tmpdir/home/.agents/skills/plak-cli/SKILL.md" ] \
+    || fail "update did not install the global skill"
 cmp -s "$new_payload" "$tmpdir/upgrade-bin/plak" || fail "upgrade installed different bytes"
 assert_eq "755" "$(file_mode "$tmpdir/upgrade-bin/plak")" "upgraded executable mode"
-assert_contains "$tmpdir/upgrade.out" "Upgrading Plak to version ${new_version}" "upgrade message"
+assert_contains "$tmpdir/upgrade.out" "Updating Plak to version ${new_version}" "upgrade message"
 assert_contains "$upgrade_log" "raw.githubusercontent.com/plakio/plak-cli/${new_tag}/plak.sh" "upgrade tag URL"
 assert_no_main_fallback "$upgrade_log" "upgrade"
 assert_no_temps "$tmpdir/upgrade-bin" "successful upgrade"
@@ -600,7 +615,7 @@ fi
 grep -q 'local-context' "$tmpdir/home/Plak/App/gui/index.php" \
     || fail "upgrade left the old dashboard in place"
 
-# Homebrew owns both the keg and the linked bin/plak. `plak upgrade` must
+# Homebrew owns both the keg and the linked bin/plak. `plak update` must
 # delegate the CLI update to brew and keep the keg symlink, never replace it
 # with a standalone script.
 homebrew_prefix="$tmpdir/homebrew-linked"
@@ -620,7 +635,7 @@ FAKE_BREW_LINK_PATH="$homebrew_prefix/bin/plak" \
 FAKE_BREW_LINK_TARGET="$homebrew_prefix/Cellar/plak-cli/${old_version}/bin/plak" \
 FAKE_BREW_UPGRADE_KEG="$homebrew_prefix/Cellar/plak-cli/${new_version}/bin/plak" \
 FAKE_BREW_UPGRADE_SOURCE="$new_payload" \
-    "$homebrew_prefix/bin/plak" upgrade > "$tmpdir/upgrade.out" 2>&1 \
+    "$homebrew_prefix/bin/plak" update > "$tmpdir/upgrade.out" 2>&1 \
     || fail "Homebrew-linked upgrade failed: $(cat "$tmpdir/upgrade.out")"
 [ -L "$homebrew_prefix/bin/plak" ] || fail "upgrade replaced the Homebrew symlink"
 case "$(readlink "$homebrew_prefix/bin/plak")" in
@@ -655,7 +670,7 @@ FAKE_BREW_LINK_PATH="$homebrew_prefix/bin/plak" \
 FAKE_BREW_LINK_TARGET="$homebrew_prefix/Cellar/plak-cli/${old_version}/bin/plak" \
 FAKE_BREW_UPGRADE_KEG="$homebrew_prefix/Cellar/plak-cli/${new_version}/bin/plak" \
 FAKE_BREW_UPGRADE_SOURCE="$new_payload" \
-    "$homebrew_prefix/bin/plak" upgrade > "$tmpdir/upgrade.out" 2>&1 \
+    "$homebrew_prefix/bin/plak" update > "$tmpdir/upgrade.out" 2>&1 \
     || fail "Homebrew-broken-link upgrade failed: $(cat "$tmpdir/upgrade.out")"
 [ -L "$homebrew_prefix/bin/plak" ] || fail "upgrade did not repair the Homebrew symlink"
 case "$(readlink "$homebrew_prefix/bin/plak")" in
@@ -673,7 +688,7 @@ if grep -Eq 'raw\.githubusercontent\.com/plakio/plak-cli/[^/]+/plak\.sh' "$upgra
 fi
 
 # Already on the latest version but still shadowing a Homebrew keg: no brew
-# upgrade, but `plak upgrade` still repairs the link before the UI refresh.
+# upgrade, but `plak update` still repairs the link before the UI refresh.
 homebrew_prefix="$tmpdir/homebrew-broken-current"
 brew_log="$tmpdir/brew-broken-current.log"
 : > "$brew_log"
@@ -692,7 +707,7 @@ FAKE_BREW_PREFIX="$homebrew_prefix" FAKE_BREW_VERSION="$old_version" \
 FAKE_BREW_LOG="$brew_log" \
 FAKE_BREW_LINK_PATH="$homebrew_prefix/bin/plak" \
 FAKE_BREW_LINK_TARGET="$homebrew_prefix/Cellar/plak-cli/${old_version}/bin/plak" \
-    "$homebrew_prefix/bin/plak" upgrade > "$tmpdir/upgrade.out" 2>&1 \
+    "$homebrew_prefix/bin/plak" update > "$tmpdir/upgrade.out" 2>&1 \
     || fail "already-current Homebrew upgrade failed: $(cat "$tmpdir/upgrade.out")"
 [ -L "$homebrew_prefix/bin/plak" ] || fail "already-current upgrade did not repair the Homebrew symlink"
 case "$(readlink "$homebrew_prefix/bin/plak")" in
@@ -717,7 +732,7 @@ PLAK_NO_PATH_PRELUDE=1 HOME="$tmpdir/home" TMPDIR="$tmpdir/tmp" \
 FAKE_CURL_LOG="$upgrade_log" FAKE_TAGS_JSON="$new_tags" FAKE_PAYLOAD="$new_payload" \
 FAKE_BREW_PREFIX="$tmpdir/homebrew-linked" FAKE_BREW_VERSION="$old_version" \
 FAKE_BREW_LOG="$standalone_brew_log" \
-    "$tmpdir/upgrade-bin/plak" upgrade > "$tmpdir/upgrade.out" 2>&1 \
+    "$tmpdir/upgrade-bin/plak" update > "$tmpdir/upgrade.out" 2>&1 \
     || fail "standalone upgrade with a Homebrew prefix failed: $(cat "$tmpdir/upgrade.out")"
 cmp -s "$new_payload" "$tmpdir/upgrade-bin/plak" \
     || fail "standalone upgrade outside the Homebrew prefix was skipped"
@@ -727,12 +742,15 @@ fi
 
 # Already current: no script download; the UI/theme refresh is still allowed.
 reset_upgrade_prior
+rm -rf "$tmpdir/home/.agents/skills/plak-cli"
 : > "$upgrade_log"
 same_tags="$tmpdir/same-tags.json"
 tags_json "v${old_version}" > "$same_tags"
 run_upgrade "$upgrade_log" "$same_tags" "$new_payload" > "$tmpdir/upgrade.out" 2>&1 \
     || fail "upgrade at current version failed"
 assert_contains "$tmpdir/upgrade.out" "already using the latest stable version" "already current message"
+[ -f "$tmpdir/home/.agents/skills/plak-cli/SKILL.md" ] \
+    || fail "already-current update did not refresh the global skill"
 if grep -Eq 'raw\.githubusercontent\.com/plakio/plak-cli/[^/]+/plak\.sh' "$upgrade_log"; then
     fail "already-current upgrade downloaded a script"
 fi
@@ -801,7 +819,7 @@ cat > "$tmpdir/fakebin/chmod" <<'CHMOD'
 #!/usr/bin/env bash
 for arg in "$@"; do
     case "$arg" in
-        *.plak-upgrade.*)
+        *.plak-update.*)
             if [ "${FAKE_CHMOD_FAIL_UPGRADE:-0}" = "1" ]; then
                 echo "fake chmod: refusing $arg" >&2
                 exit 1
@@ -818,7 +836,7 @@ if FAKE_CHMOD_FAIL_UPGRADE=1 run_upgrade "$upgrade_log" "$new_tags" "$new_payloa
     fail "upgrade accepted a chmod failure"
 fi
 assert_contains "$tmpdir/upgrade.out" "Could not set permissions" "upgrade chmod failure message"
-if grep -q 'successfully upgraded' "$tmpdir/upgrade.out"; then
+if grep -q 'successfully updated' "$tmpdir/upgrade.out"; then
     fail "upgrade reported success after a chmod failure"
 fi
 assert_upgrade_preserved "upgrade chmod failure"
@@ -843,10 +861,10 @@ payload_b="$tmpdir/plak-9.9.8.sh"
 : > "$tmpdir/upgrade-log-a"
 : > "$tmpdir/upgrade-log-b"
 FAKE_CURL_LOG="$tmpdir/upgrade-log-a" FAKE_PAYLOAD="$payload_a" FAKE_CURL_MODE=ok \
-    plak_upgrade_replace_plak_script v9.9.9 "$concurrent_target" &
+    plak_update_replace_plak_script v9.9.9 "$concurrent_target" &
 pid_a=$!
 FAKE_CURL_LOG="$tmpdir/upgrade-log-b" FAKE_PAYLOAD="$payload_b" FAKE_CURL_MODE=ok \
-    plak_upgrade_replace_plak_script v9.9.8 "$concurrent_target" &
+    plak_update_replace_plak_script v9.9.8 "$concurrent_target" &
 pid_b=$!
 wait "$pid_a" || fail "concurrent upgrade replacement A failed"
 wait "$pid_b" || fail "concurrent upgrade replacement B failed"
@@ -858,7 +876,7 @@ esac
 if ! cmp -s "$concurrent_target" "$payload_a" && ! cmp -s "$concurrent_target" "$payload_b"; then
     fail "concurrent upgrades left bytes from neither payload"
 fi
-unique_temps=$(awk -F'\t' '$2 ~ /plak-upgrade\./ {print $2}' "$tmpdir/upgrade-log-a" "$tmpdir/upgrade-log-b" | sort -u | wc -l | tr -d ' ')
+unique_temps=$(awk -F'\t' '$2 ~ /plak-update\./ {print $2}' "$tmpdir/upgrade-log-a" "$tmpdir/upgrade-log-b" | sort -u | wc -l | tr -d ' ')
 [ "$unique_temps" -eq 2 ] || fail "concurrent upgrades shared a staging path"
 assert_no_temps "$concurrent_dir" "concurrent upgrade replacements"
 

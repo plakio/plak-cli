@@ -9,6 +9,9 @@ export PLAK_INSTALL_DIR="$tmpdir/bin" PLAK_INSTALL_URL="file://$ROOT_DIR/plak.sh
 export PATH="$PLAK_INSTALL_DIR:$PATH"
 bash "$ROOT_DIR/install.sh" > "$tmpdir/success"
 grep -q 'Installed Plak' "$tmpdir/success"
+grep -q 'Installing the global Plak agent skill' "$tmpdir/success" || exit 1
+[ -f "$HOME/.agents/skills/plak-cli/SKILL.md" ] || { echo 'universal installer did not install the global skill'; exit 1; }
+grep -q '^name: plak-cli$' "$HOME/.agents/skills/plak-cli/SKILL.md" || exit 1
 "$PLAK_INSTALL_DIR/plak" version | grep -Eq '^plak v[0-9]+\.[0-9]+\.[0-9]+$'
 cp "$PLAK_INSTALL_DIR/plak" "$tmpdir/original"
 # Same entrypoint as curl | bash, with a local deterministic payload.

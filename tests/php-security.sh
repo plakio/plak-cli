@@ -848,7 +848,7 @@ apt_warn_log="$tmpdir/apt-warn.log"
     grep -q 'PHP startup still cannot load' "$tmpdir/upgrade-apt-warn-fail.log" || exit 1
 ) || fail "persistent PHP startup warning was not rejected"
 
-# --- plak upgrade decision: PHP 8.5.11 triggers even at FrankenPHP 1.13.2
+# --- plak update decision: PHP 8.5.11 triggers even at FrankenPHP 1.13.2
 # plak_frankenphp_needs_update returns 0 when an update is required.
 plak_frankenphp_needs_update 1.13.2 1.13.2 1
 [ "$?" -eq 0 ] || fail "a stale PHP at an equal FrankenPHP version was not selected for update"

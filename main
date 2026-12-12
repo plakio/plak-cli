@@ -116,7 +116,7 @@ Commands:
   health      Diagnose services, disk and OPcache; tune cache and HTTP2
   install     Install required dependencies
   skill       Install the Plak agent skill
-  upgrade     Upgrade the local site stack
+  update      Update Plak and the local site stack
   version     Show Plak version
   help        Show this help
 
@@ -182,7 +182,7 @@ HELP
             if declare -F plak_skill_help >/dev/null 2>&1; then
                 plak_skill_help
             else
-                echo "Usage: plak skill install [--no-windows] [codex|claude-code|opencode|hermes|pi|global|all]"
+                echo "Usage: plak skill install [--no-windows] [--no-companion] [codex|claude-code|opencode|hermes|pi|global|all]"
             fi
             ;;
         connect|disconnect)
@@ -284,6 +284,9 @@ HELP
         version)
             echo "Usage: plak version"
             ;;
+        update|upgrade)
+            echo "Usage: plak update [--yes]"
+            ;;
         *)
             if declare -F plak_site_display_command_help >/dev/null 2>&1; then
                 plak_site_display_command_help "$command"
@@ -344,7 +347,7 @@ main() {
     fi
 
     case "$command" in
-        add|import|clone|delete|rename|list|path|edit|pull|push|login|enable|disable|reload|trust|db|snapshot|history|directive|proxy|tailscale|mappings|lan|ports|memory|log|share|wsl-hosts|url|upgrade|install|health|connect|disconnect|panel|lookup|sandbox)
+        add|import|clone|delete|rename|list|path|edit|pull|push|login|enable|disable|reload|trust|db|snapshot|history|directive|proxy|tailscale|mappings|lan|ports|memory|log|share|wsl-hosts|url|update|upgrade|install|health|connect|disconnect|panel|lookup|sandbox)
             set +e
             ;;
     esac
@@ -444,7 +447,7 @@ main() {
             ;;
         reload)
             # Reload also refreshes the dashboard, editor and Adminer assets.
-            # Do not require MariaDB, Mailpit or WP-CLI here: `plak upgrade`
+            # Do not require MariaDB, Mailpit or WP-CLI here: `plak update`
             # may run before those are on PATH, and the UI refresh is still
             # valid (and needed) even when one of them is missing.
             plak_site_reload "$@"
@@ -546,8 +549,8 @@ main() {
             check_dependencies
             plak_site_url "$@"
             ;;
-        upgrade)
-            plak_site_upgrade "$@"
+        update|upgrade)
+            plak_site_update "$@"
             ;;
         status|doctor)
             plak_status "$@"

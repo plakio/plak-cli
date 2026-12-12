@@ -69,8 +69,8 @@ HELP
         url)
             echo "Usage: plak url <site>"
             ;;
-        upgrade)
-            echo "Usage: plak upgrade [--yes]"
+        update|upgrade)
+            echo "Usage: plak update [--yes]"
             ;;
         *)
             plak_show_help

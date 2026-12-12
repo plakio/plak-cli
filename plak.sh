@@ -116,7 +116,7 @@ Commands:
   health      Diagnose services, disk and OPcache; tune cache and HTTP2
   install     Install required dependencies
   skill       Install the Plak agent skill
-  upgrade     Upgrade the local site stack
+  update      Update Plak and the local site stack
   version     Show Plak version
   help        Show this help
 
@@ -182,7 +182,7 @@ HELP
             if declare -F plak_skill_help >/dev/null 2>&1; then
                 plak_skill_help
             else
-                echo "Usage: plak skill install [--no-windows] [codex|claude-code|opencode|hermes|pi|global|all]"
+                echo "Usage: plak skill install [--no-windows] [--no-companion] [codex|claude-code|opencode|hermes|pi|global|all]"
             fi
             ;;
         connect|disconnect)
@@ -284,6 +284,9 @@ HELP
         version)
             echo "Usage: plak version"
             ;;
+        update|upgrade)
+            echo "Usage: plak update [--yes]"
+            ;;
         *)
             if declare -F plak_site_display_command_help >/dev/null 2>&1; then
                 plak_site_display_command_help "$command"
@@ -344,7 +347,7 @@ main() {
     fi
 
     case "$command" in
-        add|import|clone|delete|rename|list|path|edit|pull|push|login|enable|disable|reload|trust|db|snapshot|history|directive|proxy|tailscale|mappings|lan|ports|memory|log|share|wsl-hosts|url|upgrade|install|health|connect|disconnect|panel|lookup|sandbox)
+        add|import|clone|delete|rename|list|path|edit|pull|push|login|enable|disable|reload|trust|db|snapshot|history|directive|proxy|tailscale|mappings|lan|ports|memory|log|share|wsl-hosts|url|update|upgrade|install|health|connect|disconnect|panel|lookup|sandbox)
             set +e
             ;;
     esac
@@ -444,7 +447,7 @@ main() {
             ;;
         reload)
             # Reload also refreshes the dashboard, editor and Adminer assets.
-            # Do not require MariaDB, Mailpit or WP-CLI here: `plak upgrade`
+            # Do not require MariaDB, Mailpit or WP-CLI here: `plak update`
             # may run before those are on PATH, and the UI refresh is still
             # valid (and needed) even when one of them is missing.
             plak_site_reload "$@"
@@ -546,8 +549,8 @@ main() {
             check_dependencies
             plak_site_url "$@"
             ;;
-        upgrade)
-            plak_site_upgrade "$@"
+        update|upgrade)
+            plak_site_update "$@"
             ;;
         status|doctor)
             plak_status "$@"
@@ -1197,7 +1200,7 @@ plak_panel_revalidate_link() {
 
 # Source: shared/release
 # BEGIN plak-release-channel
-# Stable release channel shared by install.sh and `plak upgrade`.
+# Stable release channel shared by install.sh and `plak update`.
 #
 # Publication is tag-driven: the newest vMAJOR.MINOR.PATCH tag is the stable
 # release. Prereleases (v1.2.3-rc1), build metadata, foreign tags and tags with
@@ -4366,7 +4369,7 @@ is_caddy_running() {
 # Write the Plak-themed Adminer entry point (index.php with the head() hook
 # that injects the theme toggle, plus autologin) and refresh the theme
 # assets (adminer.css, adminer.js). Shared by plak_site_install (initial
-# deploy) and plak_site_upgrade (so upgraders pick up theme changes without a
+# deploy) and plak_site_update (so upgraders pick up theme changes without a
 # reinstall). Idempotent — overwrites existing files.
 deploy_adminer_theme() {
     local adminer_dir="${1:-$ADMINER_DIR}"
@@ -6363,7 +6366,7 @@ EOM
     cat > "$GUI_DIR/index.php.tmp" << 'EOM'
 <?php
 // The dashboard HTML embeds the whole design. Never let a browser reuse a
-// cached copy after `plak upgrade`/`plak reload` deploys a new one.
+// cached copy after `plak update`/`plak reload` deploys a new one.
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 header('Pragma: no-cache');
 
@@ -10993,7 +10996,7 @@ plak_health_php() {
         vulnerable)
             echo "Result:       VULNERABLE. PHP ${version:-unknown} is below the upstream"
             echo '              fixed release and this channel has no accredited backport.'
-            echo "              Run 'plak upgrade' before serving sites."
+            echo "              Run 'plak update' before serving sites."
             ;;
         unverified)
             if [ "$channel" = ambiguous ]; then
@@ -20704,8 +20707,8 @@ HELP
         url)
             echo "Usage: plak url <site>"
             ;;
-        upgrade)
-            echo "Usage: plak upgrade [--yes]"
+        update|upgrade)
+            echo "Usage: plak update [--yes]"
             ;;
         *)
             plak_show_help
@@ -21628,7 +21631,7 @@ opcache.revalidate_freq = 2
 INI
     echo "🗃️ Downloading Adminer 5.4.2..."
     curl -sL "https://github.com/vrana/adminer/releases/download/v5.4.2/adminer-5.4.2.php" -o "$ADMINER_DIR/adminer-core.php"
-    # Entry point + theme assets. Keep in sync with plak_site_upgrade so upgraders
+    # Entry point + theme assets. Keep in sync with plak_site_update so upgraders
     # pick up index.php/head() and CSS/JS changes without a full reinstall.
     deploy_adminer_theme
 
@@ -24332,7 +24335,7 @@ plak_site_push() {
 
 # Source: commands/site/reload
 plak_site_reload() {
-    # `plak upgrade` may run before the local stack has ever created ~/Plak.
+    # `plak update` may run before the local stack has ever created ~/Plak.
     # Create the state directory first: without it the reload lock cannot be
     # written and the function would silently return without deploying the UI.
     mkdir -p "$PLAK_SITE_DIR" 2>/dev/null || {
@@ -25805,7 +25808,7 @@ plak_site_trust() {
     return "$trust_rc"
 }
 
-# Source: commands/site/upgrade
+# Source: commands/site/update
 # The -gnu static builds require glibc 2.28 or later. The presence of
 # GNU_LIBC_VERSION alone is not enough: older glibc hosts need the musl build.
 plak_frankenphp_glibc_supports_gnu() {
@@ -25965,7 +25968,7 @@ plak_php_upgrade_blocked() {
             echo "   Homebrew formulae are built from upstream PHP releases; do not rely" >&2
             echo "   on a distribution-style CVE backport for this runtime." >&2
             echo "   Upgrade or reinstall the frankenphp formula and its PHP dependency," >&2
-            echo "   then run 'plak upgrade' again." >&2
+            echo "   then run 'plak update' again." >&2
             ;;
         ambiguous)
             echo "   Plak refused to overwrite a path whose Homebrew ownership could not" >&2
@@ -25989,7 +25992,7 @@ plak_php_confirm_ambiguous_static() {
     echo "   not its linked keg path, or the brew metadata could not be read." >&2
     echo "   Plak will not overwrite a Homebrew-managed or unproven path." >&2
     if [ ! -t 0 ]; then
-        echo "   Run 'plak upgrade' interactively to confirm a standalone replacement." >&2
+        echo "   Run 'plak update' interactively to confirm a standalone replacement." >&2
         return 1
     fi
     gum confirm "Replace ${path} with a validated standalone FrankenPHP binary?"
@@ -26216,11 +26219,11 @@ upgrade_frankenphp() {
     return 0
 }
 
-plak_upgrade_replace_plak_script() {
+plak_update_replace_plak_script() {
     # Run in a subshell so the EXIT/INT/TERM traps only cover this replacement.
     # The download is staged next to the destination and renamed atomically;
     # any failure leaves the current installation untouched.
-    # NOTE: this helper is always called as `if ! plak_upgrade_replace_...`,
+    # NOTE: this helper is always called as `if ! plak_update_replace_...`,
     # which suppresses `set -e` inside the whole function/subshell. Every
     # fallible step below must therefore be checked explicitly; an unchecked
     # failure (e.g. chmod) would otherwise swap in a broken file and still
@@ -26242,7 +26245,7 @@ plak_upgrade_replace_plak_script() {
             echo "Cannot replace $install_path: it is a directory." >&2
             exit 1
         fi
-        if ! temp_script=$(mktemp "$install_dir/.plak-upgrade.XXXXXX"); then
+        if ! temp_script=$(mktemp "$install_dir/.plak-update.XXXXXX"); then
             echo "Could not create a temporary file in $install_dir." >&2
             exit 1
         fi
@@ -26271,7 +26274,7 @@ plak_upgrade_replace_plak_script() {
 # formula owns the linked bin/plak. Replacing a Homebrew symlink with a regular
 # script makes the next `brew upgrade` fail at the link step, leaving the new
 # keg in the Cellar while the old standalone file keeps shadowing it.
-plak_upgrade_homebrew_cli_owner() {
+plak_update_homebrew_cli_owner() {
     local install_path="${1:-}" prefix resolved
     [ -n "$install_path" ] || return 1
     resolved=$(plak_php_runtime_realpath "$install_path") || resolved="$install_path"
@@ -26300,7 +26303,7 @@ plak_upgrade_homebrew_cli_owner() {
 # True only when bin/plak resolves to the plak-cli keg. A regular file at that
 # path means an older standalone updater (or installer) already broke the link;
 # `brew link --overwrite` is the repair, not another standalone replacement.
-plak_upgrade_homebrew_cli_linked() {
+plak_update_homebrew_cli_linked() {
     local install_path="${1:-}" prefix resolved
     [ -n "$install_path" ] || return 1
     resolved=$(plak_php_runtime_realpath "$install_path") || resolved="$install_path"
@@ -26320,7 +26323,7 @@ plak_upgrade_homebrew_cli_linked() {
 # Return the installed formula name. Homebrew resolves the short name for a
 # tapped formula, but the fully qualified name is the fallback when the tap
 # was installed under a different alias.
-plak_upgrade_homebrew_cli_formula() {
+plak_update_homebrew_cli_formula() {
     if brew list --versions plak-cli >/dev/null 2>&1; then
         printf '%s\n' plak-cli
         return 0
@@ -26336,10 +26339,10 @@ plak_upgrade_homebrew_cli_formula() {
 # also handles a root-owned regular file: Homebrew refuses to include it in
 # `link_overwrite`, but `brew link --overwrite` can unlink it when the prefix
 # directory is writable.
-plak_upgrade_homebrew_cli_relink() {
+plak_update_homebrew_cli_relink() {
     local install_path="${1:-}" formula="${2:-plak-cli}"
 
-    plak_upgrade_homebrew_cli_linked "$install_path" && return 0
+    plak_update_homebrew_cli_linked "$install_path" && return 0
     echo "🔗 Restoring the Homebrew link for ${install_path}..."
     if brew link --overwrite "$formula"; then
         return 0
@@ -26351,9 +26354,9 @@ plak_upgrade_homebrew_cli_relink() {
 }
 
 # Hand the CLI replacement to Homebrew instead of writing a standalone script
-# over the symlink. `plak upgrade` can then run brew upgrade and reload the UI
+# over the symlink. `plak update` can then run brew upgrade and reload the UI
 # in one command, just like the universal installer.
-plak_upgrade_homebrew_cli_upgrade() {
+plak_update_homebrew_cli_brew_upgrade() {
     local auto_yes="${1:-false}" formula="${2:-plak-cli}"
     local -a args=(upgrade)
 
@@ -26361,7 +26364,7 @@ plak_upgrade_homebrew_cli_upgrade() {
     args+=("$formula")
     echo "🍺 Homebrew manages the Plak CLI; running: brew ${args[*]}"
     if ! brew "${args[@]}"; then
-        echo "❌ Homebrew could not upgrade the Plak CLI." >&2
+        echo "❌ Homebrew could not update the Plak CLI." >&2
         echo "   Run: brew upgrade ${formula}" >&2
         return 1
     fi
@@ -26370,7 +26373,7 @@ plak_upgrade_homebrew_cli_upgrade() {
 
 # Resolve the plak binary inside the Homebrew keg. Unlike bin/plak, this path
 # is executable even when an old standalone file still shadows the symlink.
-plak_upgrade_homebrew_cli_keg_binary() {
+plak_update_homebrew_cli_keg_binary() {
     local formula prefix
 
     command -v brew >/dev/null 2>&1 || return 1
@@ -26388,15 +26391,15 @@ plak_upgrade_homebrew_cli_keg_binary() {
 # installed script. This is deliberately just `reload`: it deploys the UI
 # assets before the service-specific work, and it no longer requires the
 # whole local stack to be on PATH.
-plak_site_upgrade_reload_ui() {
+plak_site_update_reload_ui() {
     local install_path="${1:-}" reload_path keg_binary
     [ -n "$install_path" ] || return 1
 
     reload_path="$install_path"
     # When Homebrew owns the CLI, prefer its keg binary: the linked path can
     # still be an old standalone file until `brew link --overwrite` is run.
-    if plak_upgrade_homebrew_cli_owner "$install_path" &&
-        keg_binary=$(plak_upgrade_homebrew_cli_keg_binary); then
+    if plak_update_homebrew_cli_owner "$install_path" &&
+        keg_binary=$(plak_update_homebrew_cli_keg_binary); then
         reload_path="$keg_binary"
     fi
 
@@ -26409,7 +26412,42 @@ plak_site_upgrade_reload_ui() {
     return 0
 }
 
-plak_site_upgrade() {
+# Refresh the global agent skill (~/.agents/skills/plak-cli) with the binary
+# that now owns the CLI. This runs even when the CLI was already current, and
+# it never turns a successful CLI update into a failure: a skill download
+# problem only warns, with the manual command to retry.
+plak_site_update_install_global_skill() {
+    local install_path="${1:-}" homebrew_managed="${2:-false}" skill_path=""
+
+    if [ "${PLAK_INSTALL_SKILL:-1}" = "0" ]; then
+        echo "Skipping the global Plak agent skill (PLAK_INSTALL_SKILL=0)."
+        return 0
+    fi
+    if [ -z "${HOME:-}" ]; then
+        echo "⚠️ HOME is not set; skipping the global Plak agent skill." >&2
+        return 0
+    fi
+
+    if [ "$homebrew_managed" = true ]; then
+        skill_path=$(plak_update_homebrew_cli_keg_binary 2>/dev/null || true)
+    fi
+    [ -n "$skill_path" ] && [ -x "$skill_path" ] || skill_path="$install_path"
+    if [ -z "$skill_path" ] || [ ! -x "$skill_path" ]; then
+        echo "⚠️ Could not find the updated Plak binary to refresh the global agent skill." >&2
+        echo "   Run: plak skill install global" >&2
+        return 0
+    fi
+
+    echo ""
+    echo "🤖 Installing the global Plak agent skill..."
+    if ! "$skill_path" skill install --no-companion global; then
+        echo "⚠️ Could not refresh the global Plak agent skill." >&2
+        echo "   Run: plak skill install global" >&2
+    fi
+    return 0
+}
+
+plak_site_update() {
     local auto_yes=false
     for arg in "$@"; do
         case "$arg" in
@@ -26436,9 +26474,9 @@ plak_site_upgrade() {
     # Detect Homebrew once, outside the version comparison: an already-current
     # standalone file can still be shadowing a broken Homebrew link, and the
     # repair notice must be shown even when there is no new tag to install.
-    if plak_upgrade_homebrew_cli_owner "$install_path"; then
+    if plak_update_homebrew_cli_owner "$install_path"; then
         homebrew_managed=true
-        homebrew_formula=$(plak_upgrade_homebrew_cli_formula)
+        homebrew_formula=$(plak_update_homebrew_cli_formula)
     fi
 
     current_version="${PLAK_VERSION:-}"
@@ -26471,24 +26509,24 @@ plak_site_upgrade() {
         else
             echo "✅ Your current Plak version ($current_version) is newer than the latest stable release ($latest_version). No action taken."
         fi
-        if [ "$homebrew_managed" = true ] && ! plak_upgrade_homebrew_cli_linked "$install_path"; then
+        if [ "$homebrew_managed" = true ] && ! plak_update_homebrew_cli_linked "$install_path"; then
             echo ""
             echo "ℹ️  Plak CLI is managed by Homebrew."
-            plak_upgrade_homebrew_cli_relink "$install_path" "$homebrew_formula" || return 1
+            plak_update_homebrew_cli_relink "$install_path" "$homebrew_formula" || return 1
         fi
     else
-        echo "🚀 Upgrading Plak to version $latest_version ($latest_tag)..."
+        echo "🚀 Updating Plak to version $latest_version ($latest_tag)..."
 
         if [ "$homebrew_managed" = true ]; then
             echo "ℹ️  Plak CLI is managed by Homebrew."
-            plak_upgrade_homebrew_cli_relink "$install_path" "$homebrew_formula" || return 1
-            if ! plak_upgrade_homebrew_cli_upgrade "$auto_yes" "$homebrew_formula"; then
+            plak_update_homebrew_cli_relink "$install_path" "$homebrew_formula" || return 1
+            if ! plak_update_homebrew_cli_brew_upgrade "$auto_yes" "$homebrew_formula"; then
                 return 1
             fi
-            if ! plak_upgrade_homebrew_cli_linked "$install_path"; then
-                plak_upgrade_homebrew_cli_relink "$install_path" "$homebrew_formula" || return 1
+            if ! plak_update_homebrew_cli_linked "$install_path"; then
+                plak_update_homebrew_cli_relink "$install_path" "$homebrew_formula" || return 1
             fi
-            keg_bin=$(plak_upgrade_homebrew_cli_keg_binary) || keg_bin=""
+            keg_bin=$(plak_update_homebrew_cli_keg_binary) || keg_bin=""
             keg_version=""
             if [ -n "$keg_bin" ]; then
                 keg_version=$("$keg_bin" version 2>/dev/null | awk '{print $2}')
@@ -26505,19 +26543,21 @@ plak_site_upgrade() {
             install_dir=$(dirname "$install_path")
             if [ ! -w "$install_dir" ]; then
                 echo "❌ Error: No write permissions for '$install_dir'."
-                echo "   Please try running with sudo: 'sudo plak upgrade'"
+                echo "   Please try running with sudo: 'sudo plak update'"
                 return 1
             fi
 
-            if ! plak_upgrade_replace_plak_script "$latest_tag" "$install_path"; then
+            if ! plak_update_replace_plak_script "$latest_tag" "$install_path"; then
                 echo "❌ Error: Failed to replace the Plak script. Your existing installation at '$install_path' was left unchanged." >&2
                 return 1
             fi
 
-            echo "✅ Plak has been successfully upgraded to version $latest_version!"
+            echo "✅ Plak has been successfully updated to version $latest_version!"
             echo "   Run 'plak version' to see the new version."
         fi
     fi
+
+    plak_site_update_install_global_skill "$install_path" "$homebrew_managed" || true
 
     # --- New Section: FrankenPHP Upgrade Check ---
     echo ""
@@ -26527,7 +26567,7 @@ plak_site_upgrade() {
         echo "   - ⚠️ FrankenPHP not found. Skipping update check."
         # Still refresh the dashboard/editor/Adminer: the CLI can be upgraded
         # before the local stack exists, and the UI assets are independent.
-        plak_site_upgrade_reload_ui "$install_path" || true
+        plak_site_update_reload_ui "$install_path" || true
         return 0
     fi
 
@@ -26581,7 +26621,7 @@ plak_site_upgrade() {
     local adminer_file="$ADMINER_DIR/adminer-core.php"
     if [ ! -f "$adminer_file" ]; then
         echo "   - ⚠️ Adminer not found. Skipping update check."
-        plak_site_upgrade_reload_ui "$install_path" || true
+        plak_site_update_reload_ui "$install_path" || true
         return 0
     fi
 
@@ -26715,7 +26755,7 @@ plak_site_upgrade() {
 
     # Invoke the on-disk binary so a freshly-upgraded script's new functions are used
     # (the currently-running process still holds the pre-upgrade functions in memory).
-    plak_site_upgrade_reload_ui "$install_path" || true
+    plak_site_update_reload_ui "$install_path" || true
 
     local restart_needed=false
     [ "$PLAK_FRANKENPHP_UPDATED" = true ] && restart_needed=true
@@ -26770,7 +26810,7 @@ plak_site_upgrade() {
     fi
 }
 
-# Used by both `plak install` and `plak upgrade`: probe the actual embedded
+# Used by both `plak install` and `plak update`: probe the actual embedded
 # PHP, update through the owning channel when needed, and fail closed if the
 # runtime still cannot be verified as fixed.
 plak_php_ensure_safe_runtime() {
@@ -27091,7 +27131,7 @@ plak_skill_install_wpmcp_companion() {
 plak_skill_help() {
     cat <<'HELP'
 Usage:
-  plak skill install [--no-windows] [codex|claude-code|opencode|hermes|pi|global|all]
+  plak skill install [--no-windows] [--no-companion] [codex|claude-code|opencode|hermes|pi|global|all]
   plak skill help
 
 Installs the Plak CLI agent skill for supported coding agents.
@@ -27110,6 +27150,8 @@ claude-code, opencode and global so native Windows agents can find it.
 Use --no-windows (or PLAK_SKILL_NO_WINDOWS=1) to install only in WSL.
 Set PLAK_WINDOWS_HOME to override the detected Windows profile.
 Hermes and Pi Windows discovery is not verified; they install only in WSL.
+Use --no-companion to install only the Plak skill (the installer and
+plak update use it for their automatic global refresh).
 HELP
 }
 
@@ -27251,7 +27293,8 @@ WINDOWS
 }
 
 plak_skill_install_target() {
-    local target="$1" home_root="${2:-$HOME}" dest source_dir label="" downloaded
+    local target="$1" home_root="${2:-$HOME}" install_companion="${3:-true}"
+    local dest source_dir label="" downloaded
     dest=$(plak_skill_target_path "$target" "$home_root") || return 1
     [ "$home_root" = "$HOME" ] || label=" (Windows)"
 
@@ -27286,7 +27329,9 @@ plak_skill_install_target() {
     fi
 
     plak_ui_success "Installed Plak skill for $target$label: $dest/SKILL.md"
-    plak_skill_install_wpmcp_companion "$target" "$home_root"
+    if [ "$install_companion" = true ]; then
+        plak_skill_install_wpmcp_companion "$target" "$home_root"
+    fi
 }
 
 plak_skill_prompt_targets() {
@@ -27353,7 +27398,7 @@ plak_skill_prompt_targets() {
 
 plak_skill_install() {
     local targets=() arg normalized target failed=false
-    local install_windows=true windows_home=""
+    local install_windows=true install_companion=true windows_home=""
 
     [ "${PLAK_SKILL_NO_WINDOWS:-0}" = "1" ] && install_windows=false
 
@@ -27370,6 +27415,9 @@ plak_skill_install() {
                     ;;
                 --no-windows)
                     install_windows=false
+                    ;;
+                --no-companion)
+                    install_companion=false
                     ;;
                 *)
                     if ! normalized=$(plak_skill_normalize_target "$arg"); then
@@ -27408,12 +27456,12 @@ plak_skill_install() {
             *",$target,"*) continue ;;
         esac
         seen="$seen$target,"
-        if ! plak_skill_install_target "$target"; then
+        if ! plak_skill_install_target "$target" "$HOME" "$install_companion"; then
             failed=true
         fi
         if [ -n "$windows_home" ]; then
             if plak_skill_windows_supported "$target"; then
-                if ! plak_skill_install_target "$target" "$windows_home"; then
+                if ! plak_skill_install_target "$target" "$windows_home" "$install_companion"; then
                     failed=true
                 fi
             else

@@ -376,4 +376,12 @@ hash -r
 grep -q 'wp-mcp-cli/v0.1.9/skills/wp-mcp/SKILL.md' "$CURL_LOG" || fail 'wp-mcp skill fallback was not pinned to a release'
 [ ! -e "$HOME/.codex/skills/wp-mcp/SKILL.md" ] || fail 'fallback wrote to an unselected target'
 
+# --- skill companion: --no-companion installs only the Plak skill -----------
+rm -f "$HOME/.config/opencode/skills/wp-mcp/SKILL.md"
+: > "$WPMCP_LOG"
+./plak.sh skill install --no-windows --no-companion opencode >/dev/null 2>&1 || fail 'skill install --no-companion failed'
+[ -f "$HOME/.config/opencode/skills/plak-cli/SKILL.md" ] || fail 'skill install --no-companion skipped the Plak skill'
+[ ! -e "$HOME/.config/opencode/skills/wp-mcp/SKILL.md" ] || fail '--no-companion still installed the wp-mcp companion'
+[ ! -s "$WPMCP_LOG" ] || fail '--no-companion delegated to wp-mcp-cli'
+
 echo 'Agent regression tests passed.'

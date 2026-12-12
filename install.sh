@@ -3,7 +3,7 @@
 set -euo pipefail
 
 # BEGIN plak-release-channel
-# Stable release channel shared by install.sh and `plak upgrade`.
+# Stable release channel shared by install.sh and `plak update`.
 #
 # Publication is tag-driven: the newest vMAJOR.MINOR.PATCH tag is the stable
 # release. Prereleases (v1.2.3-rc1), build metadata, foreign tags and tags with
@@ -588,7 +588,7 @@ fi
 
 destination="$install_dir/plak"
 
-# Never replace a binary Homebrew owns. `plak upgrade` already refuses this;
+# Never replace a binary Homebrew owns. `plak update` already refuses this;
 # the universal installer must do the same or it breaks the next brew upgrade.
 plak_installer_assert_not_homebrew_destination "$destination"
 
@@ -780,6 +780,30 @@ plak_installer_run_stack() {
         "$destination" install ${args[@]+"${args[@]}"}
     fi
 }
+
+# Install/refresh the global agent skill (~/.agents/skills/plak-cli) with the
+# binary that was just installed. Best-effort: a skill download problem must
+# not turn a successful CLI install into a failure, but it is reported with
+# the exact manual command. Set PLAK_INSTALL_SKILL=0 to skip it.
+plak_installer_install_global_skill() {
+    if [ "${PLAK_INSTALL_SKILL:-1}" = "0" ]; then
+        echo "Skipping the global Plak agent skill (PLAK_INSTALL_SKILL=0)."
+        return 0
+    fi
+    if [ -z "${HOME:-}" ]; then
+        echo "Warning: HOME is not set; skipping the global Plak agent skill." >&2
+        return 0
+    fi
+
+    echo "Installing the global Plak agent skill..."
+    if ! "$destination" skill install --no-companion global; then
+        echo "Warning: could not install the global Plak agent skill." >&2
+        echo "Run: $destination skill install global" >&2
+    fi
+    return 0
+}
+
+plak_installer_install_global_skill
 
 if [ "$CLI_ONLY" = true ]; then
     exit 0

@@ -65,7 +65,7 @@ plak_skill_install_wpmcp_companion() {
 plak_skill_help() {
     cat <<'HELP'
 Usage:
-  plak skill install [--no-windows] [codex|claude-code|opencode|hermes|pi|global|all]
+  plak skill install [--no-windows] [--no-companion] [codex|claude-code|opencode|hermes|pi|global|all]
   plak skill help
 
 Installs the Plak CLI agent skill for supported coding agents.
@@ -84,6 +84,8 @@ claude-code, opencode and global so native Windows agents can find it.
 Use --no-windows (or PLAK_SKILL_NO_WINDOWS=1) to install only in WSL.
 Set PLAK_WINDOWS_HOME to override the detected Windows profile.
 Hermes and Pi Windows discovery is not verified; they install only in WSL.
+Use --no-companion to install only the Plak skill (the installer and
+plak update use it for their automatic global refresh).
 HELP
 }
 
@@ -225,7 +227,8 @@ WINDOWS
 }
 
 plak_skill_install_target() {
-    local target="$1" home_root="${2:-$HOME}" dest source_dir label="" downloaded
+    local target="$1" home_root="${2:-$HOME}" install_companion="${3:-true}"
+    local dest source_dir label="" downloaded
     dest=$(plak_skill_target_path "$target" "$home_root") || return 1
     [ "$home_root" = "$HOME" ] || label=" (Windows)"
 
@@ -260,7 +263,9 @@ plak_skill_install_target() {
     fi
 
     plak_ui_success "Installed Plak skill for $target$label: $dest/SKILL.md"
-    plak_skill_install_wpmcp_companion "$target" "$home_root"
+    if [ "$install_companion" = true ]; then
+        plak_skill_install_wpmcp_companion "$target" "$home_root"
+    fi
 }
 
 plak_skill_prompt_targets() {
@@ -327,7 +332,7 @@ plak_skill_prompt_targets() {
 
 plak_skill_install() {
     local targets=() arg normalized target failed=false
-    local install_windows=true windows_home=""
+    local install_windows=true install_companion=true windows_home=""
 
     [ "${PLAK_SKILL_NO_WINDOWS:-0}" = "1" ] && install_windows=false
 
@@ -344,6 +349,9 @@ plak_skill_install() {
                     ;;
                 --no-windows)
                     install_windows=false
+                    ;;
+                --no-companion)
+                    install_companion=false
                     ;;
                 *)
                     if ! normalized=$(plak_skill_normalize_target "$arg"); then
@@ -382,12 +390,12 @@ plak_skill_install() {
             *",$target,"*) continue ;;
         esac
         seen="$seen$target,"
-        if ! plak_skill_install_target "$target"; then
+        if ! plak_skill_install_target "$target" "$HOME" "$install_companion"; then
             failed=true
         fi
         if [ -n "$windows_home" ]; then
             if plak_skill_windows_supported "$target"; then
-                if ! plak_skill_install_target "$target" "$windows_home"; then
+                if ! plak_skill_install_target "$target" "$windows_home" "$install_companion"; then
                     failed=true
                 fi
             else

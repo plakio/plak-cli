@@ -18,6 +18,8 @@ grep -q 'PLAK_YES=1 bash' install.ps1 || fail "missing Linux installer handoff"
 grep -q 'plak trust' install.ps1 || fail "missing trust hint"
 grep -q 'plak wsl-hosts' install.ps1 || fail "missing wsl-hosts hint"
 grep -q 'Docker was not installed' install.ps1 || fail "missing Docker clarification"
+grep -q 'plak skill install --no-companion global' install.ps1 || fail "bootstrapper does not install the global skill"
+grep -q '%USERPROFILE%\\.agents\\skills\\plak-cli\\SKILL.md' install.ps1 || fail "bootstrapper does not report the Windows global skill path"
 if grep -q -- 'wsl.exe --install -d Debian' install.ps1; then fail "bootstrapper installs Debian"; fi
 if grep -q 'Docker Desktop' install.ps1; then fail "bootstrapper mentions installing Docker Desktop"; fi
 grep -q 'install.ps1' agent-setup/README.md || fail "redirect documentation missing"

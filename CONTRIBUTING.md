@@ -58,7 +58,7 @@ Publishing is **tag-driven**: the Git tag is the source of truth and the distrib
 
 `scripts/release.sh` compiles `plak.sh` before creating the tag, so the tag archive used by Homebrew and the `plak.sh` downloaded by the stable channel contain the same compiled release source.
 
-`scripts/release.sh` does **not** create the GitHub Release page; `.github/workflows/release-notes.yml` does it from the tag, with generated notes. The release page is supplementary and must not be treated as the publication trigger. GitHub Releases are not needed by Homebrew, the universal installer (`install.sh`, served by `https://plak.sh/install`) or `plak upgrade`. Homebrew builds from the tag archive; the installer and `plak upgrade` resolve the newest stable `vMAJOR.MINOR.PATCH` tag from the GitHub tags API and download `plak.sh` from that exact tag. They never fall back to `main` or `releases/latest`. See the stable channel section in `docs/homebrew.md`.
+`scripts/release.sh` does **not** create the GitHub Release page; `.github/workflows/release-notes.yml` does it from the tag, with generated notes. The release page is supplementary and must not be treated as the publication trigger. GitHub Releases are not needed by Homebrew, the universal installer (`install.sh`, served by `https://plak.sh/install`) or `plak update`. Homebrew builds from the tag archive; the installer and `plak update` resolve the newest stable `vMAJOR.MINOR.PATCH` tag from the GitHub tags API and download `plak.sh` from that exact tag. They never fall back to `main` or `releases/latest`. See the stable channel section in `docs/homebrew.md`.
 
 For an explicit version:
 

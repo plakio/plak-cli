@@ -1,5 +1,5 @@
 plak_site_reload() {
-    # `plak upgrade` may run before the local stack has ever created ~/Plak.
+    # `plak update` may run before the local stack has ever created ~/Plak.
     # Create the state directory first: without it the reload lock cannot be
     # written and the function would silently return without deploying the UI.
     mkdir -p "$PLAK_SITE_DIR" 2>/dev/null || {

@@ -1,5 +1,5 @@
 # BEGIN plak-release-channel
-# Stable release channel shared by install.sh and `plak upgrade`.
+# Stable release channel shared by install.sh and `plak update`.
 #
 # Publication is tag-driven: the newest vMAJOR.MINOR.PATCH tag is the stable
 # release. Prereleases (v1.2.3-rc1), build metadata, foreign tags and tags with

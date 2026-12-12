@@ -951,7 +951,7 @@ is_caddy_running() {
 # Write the Plak-themed Adminer entry point (index.php with the head() hook
 # that injects the theme toggle, plus autologin) and refresh the theme
 # assets (adminer.css, adminer.js). Shared by plak_site_install (initial
-# deploy) and plak_site_upgrade (so upgraders pick up theme changes without a
+# deploy) and plak_site_update (so upgraders pick up theme changes without a
 # reinstall). Idempotent — overwrites existing files.
 deploy_adminer_theme() {
     local adminer_dir="${1:-$ADMINER_DIR}"
@@ -2948,7 +2948,7 @@ EOM
     cat > "$GUI_DIR/index.php.tmp" << 'EOM'
 <?php
 // The dashboard HTML embeds the whole design. Never let a browser reuse a
-// cached copy after `plak upgrade`/`plak reload` deploys a new one.
+// cached copy after `plak update`/`plak reload` deploys a new one.
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 header('Pragma: no-cache');
 

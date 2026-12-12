@@ -297,6 +297,13 @@ if ($code -ne 0) {
     Stop-Setup "Plak installation failed. Open Ubuntu with 'wsl -d $distro' and run: $installer"
 }
 
+Write-Step 'Installing the global Plak agent skill'
+$code = Invoke-Wsl -Distro $distro -User $linuxUser -Command 'plak skill install --no-companion global'
+if ($code -ne 0) {
+    Stop-Setup "Global Plak skill installation failed. Open Ubuntu with 'wsl -d $distro' and run: plak skill install global"
+}
+Write-Ok 'Global Plak skill installed in WSL and, when reachable, in the Windows user profile.'
+
 $version = Get-WslOutput -Distro $distro -User $linuxUser -Command 'plak version'
 Write-Ok $version
 $status = Get-WslOutput -Distro $distro -User $linuxUser -Command 'plak status --json'
@@ -311,6 +318,7 @@ Write-Host '  plak url demo'
 Write-Host '  plak trust'
 Write-Host '  plak wsl-hosts    # only if *.localhost does not resolve in Windows'
 Write-Host '  plak connect      # optional: connect this machine to the panel'
+Write-Host '  Global agent skill: ~/.agents/skills/plak-cli/SKILL.md (WSL) and %USERPROFILE%\.agents\skills\plak-cli\SKILL.md (Windows)'
 Write-Host ''
 Write-Host 'Docker was not installed. Plak runs on Ubuntu/WSL2 with FrankenPHP and Caddy.'
 exit 0

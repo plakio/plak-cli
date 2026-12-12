@@ -5,6 +5,24 @@ where Plak runs. A native Windows agent does not read the WSL home, so in WSL
 Plak also installs into the Windows user profile for the targets whose Windows
 discovery paths are verified.
 
+## Automatic global installation
+
+The universal installer (`install.sh`) and `plak update` install/refresh the
+`global` Plak skill automatically (with `--no-companion`, so only the Plak
+skill is refreshed there) at `~/.agents/skills/plak-cli/SKILL.md`. On WSL,
+that same `global` install also writes
+`%USERPROFILE%\.agents\skills\plak-cli\SKILL.md`. The Windows bootstrapper
+runs the universal installer inside Ubuntu as the normal Linux user and then
+runs `plak skill install --no-companion global` explicitly.
+
+Set `PLAK_INSTALL_SKILL=0` to skip the automatic refresh in the installer or
+`plak update`.
+
+Homebrew's post-install sandbox uses an isolated temporary home, so a direct
+`brew install`/`brew upgrade` cannot write the real skill directory. The
+formula caveat tells the user to run `plak skill install global`; using
+`plak update` instead refreshes it automatically after `brew upgrade`.
+
 ## Destinations
 
 Linux/WSL paths use the current user's `$HOME`. Windows paths use

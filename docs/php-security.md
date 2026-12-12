@@ -245,11 +245,11 @@ and the command exits 1.
 ### Static FrankenPHP (macOS, Linux)
 
 ```sh
-plak upgrade
+plak update
 plak health php
 ```
 
-`plak upgrade` now:
+`plak update` now:
 
 1. Probes the embedded `PHP_VERSION`, independently of the FrankenPHP version.
 2. Updates through the owning channel (static asset, apt/dnf package or
@@ -272,7 +272,7 @@ For static binaries the platform selection is:
   fixes PHP2Shell but does **not** include the FrankenPHP fixes from v1.13.2;
   build v1.13.2 from source with PHP 8.5.12 for full coverage.
 
-If no runnable, patched artifact exists, `plak upgrade` stops without replacing
+If no runnable, patched artifact exists, `plak update` stops without replacing
 the binary and names the blocker. It does not claim that updating the CLI is
 enough.
 
@@ -296,7 +296,7 @@ regular file in `/opt/homebrew/bin` (Apple Silicon) or `/usr/local/bin`
    formula-managed: use the Homebrew path below instead.
 
 2. Install the Plak version that contains the ownership fix, then run
-   `plak upgrade`. It reports the channel as `static` (not `brew`), downloads
+   `plak update`. It reports the channel as `static` (not `brew`), downloads
    the matching static asset, validates its embedded PHP, replaces only that
    standalone file atomically, and restarts the service. Do not delete the
    existing binary, do not create or remove a symlink, and do not run
@@ -310,7 +310,7 @@ regular file in `/opt/homebrew/bin` (Apple Silicon) or `/usr/local/bin`
    ```
 
    The CLI and web lines must both report a fixed PHP. A Caddy reload alone
-   keeps the old process; `plak upgrade` performs the full restart when it
+   keeps the old process; `plak update` performs the full restart when it
    changed the runtime.
 
 If Plak reports the channel as `ambiguous`, a formula that provides the
@@ -322,7 +322,7 @@ without touching the file.
 ### Linux package
 
 ```sh
-plak upgrade
+plak update
 # or, explicitly:
 sudo apt-get update
 sudo apt-get install --only-upgrade -y frankenphp \
@@ -338,7 +338,7 @@ FrankenPHP version already equals the latest release. On Debian/Ubuntu the
 separate `php-zts-cli`/`php-zts-embed` packages. Upgrading only `frankenphp`
 can leave PHP 8.5.11 installed even when the frankenphp package version says
 `+php85.12-*`; Plak upgrades the installed `php-zts*` packages too. If the
-packages still report old PHP after that, `plak upgrade` forces a reinstall of
+packages still report old PHP after that, `plak update` forces a reinstall of
 those package files before failing.
 
 If the package still reports a version below the floor, Plak reports
@@ -366,7 +366,7 @@ that patches PHP may contain a fix, but Plak does not certify it from the
 version string alone.
 
 If the command is instead a standalone static binary in the Homebrew prefix
-(no installed formula owns it), `plak upgrade` uses the static asset channel
+(no installed formula owns it), `plak update` uses the static asset channel
 described above. Do not run `brew install frankenphp` just to make detection
 recognise the path; that would add a second, conflicting runtime.
 
@@ -406,7 +406,7 @@ Verified locally on Linux ARM64 (Ubuntu 24.04, glibc 2.39) on 2026-10-22 and
   and EOL strings, probing the embedded rather than host PHP, refusing a
   downloaded artifact with vulnerable PHP (old binary retained), failed
   downloads, the Intel macOS fallback, package updates at an equal FrankenPHP
-  version, and the `plak upgrade` decision when only PHP is stale.
+  version, and the `plak update` decision when only PHP is stale.
 - The same suite now covers the ownership regression with a controlled fake
   brew: a regular `/opt/homebrew/bin/frankenphp` with no formula (`static`,
   PHP 8.5.7 `vulnerable`), a symlink into an installed Cellar keg (`brew`),
@@ -421,7 +421,7 @@ Verified locally on Linux ARM64 (Ubuntu 24.04, glibc 2.39) on 2026-10-22 and
   binary intact.
 
 The macOS 0.4.68 reproduction came from the human's machine, not from a macOS
-run here: `plak upgrade` reported FrankenPHP 1.12.4 with PHP 8.5.7
+run here: `plak update` reported FrankenPHP 1.12.4 with PHP 8.5.7
 `unverified`, listed `/opt/homebrew/bin/frankenphp` as `brew`, and stopped
 because the formula was not installed. The supplied read-only evidence was
 `ls -l` showing a regular executable (175,462,408 bytes) and

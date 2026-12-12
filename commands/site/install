@@ -602,7 +602,7 @@ opcache.revalidate_freq = 2
 INI
     echo "🗃️ Downloading Adminer 5.4.2..."
     curl -sL "https://github.com/vrana/adminer/releases/download/v5.4.2/adminer-5.4.2.php" -o "$ADMINER_DIR/adminer-core.php"
-    # Entry point + theme assets. Keep in sync with plak_site_upgrade so upgraders
+    # Entry point + theme assets. Keep in sync with plak_site_update so upgraders
     # pick up index.php/head() and CSS/JS changes without a full reinstall.
     deploy_adminer_theme
 

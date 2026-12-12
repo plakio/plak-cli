@@ -56,11 +56,13 @@ brew tap plakio/tap
 brew install plak-cli
 ```
 
-Update a Homebrew install with `plak upgrade`: it repairs the keg link if
-needed, runs `brew upgrade plak-cli` and then refreshes the local UI. You can
-also do it manually with `brew upgrade plak-cli` followed by `plak reload`.
+Update a Homebrew install with `plak update`: it repairs the keg link if
+needed, runs `brew upgrade plak-cli`, refreshes the global agent skill and
+then refreshes the local UI. For a direct `brew install`/`brew upgrade`, run
+`plak skill install global` afterwards (the formula caveat says so). You can
+also update manually with `brew upgrade plak-cli` followed by `plak reload`.
 If an older standalone upgrade replaced the Homebrew symlink with a regular
-file, `plak upgrade` repairs it automatically; `brew link --overwrite plak-cli`
+file, `plak update` repairs it automatically; `brew link --overwrite plak-cli`
 does the same repair on its own.
 
 You can also install Plak directly with the installer script:
@@ -122,7 +124,7 @@ The Plak.io/panel onboarding prompt lives at
 [agent-setup/panel/prompt.md](agent-setup/panel/prompt.md). It installs the
 CLI, connects the machine to the panel, and verifies the account.
 
-The installer and `plak upgrade` use the newest stable `vX.Y.Z` Git tag. They validate the downloaded script against that tag's embedded version and never install unreleased commits from `main`. If the tag cannot be resolved or validated, the existing installation is left untouched. On macOS arm64 the installer uses `/opt/homebrew/bin` only when that directory is already on `PATH`; otherwise it installs to `/usr/local/bin`. If the destination is not on `PATH`, it prints the line to add. See [docs/homebrew.md](docs/homebrew.md#stable-channel-selection-rules) for selection and failure behavior. `plak upgrade` also refreshes the local dashboard, HTML editor and Adminer theme, so the new UI appears without a separate `plak reload`. On Homebrew, `plak upgrade` delegates the CLI update to `brew upgrade plak-cli` and then reloads the UI; `brew upgrade plak-cli` followed by `plak reload` remains the manual path.
+The installer and `plak update` use the newest stable `vX.Y.Z` Git tag. They validate the downloaded script against that tag's embedded version and never install unreleased commits from `main`. If the tag cannot be resolved or validated, the existing installation is left untouched. On macOS arm64 the installer uses `/opt/homebrew/bin` only when that directory is already on `PATH`; otherwise it installs to `/usr/local/bin`. If the destination is not on `PATH`, it prints the line to add. See [docs/homebrew.md](docs/homebrew.md#stable-channel-selection-rules) for selection and failure behavior. The universal installer and `plak update` also install/refresh the global Plak agent skill at `~/.agents/skills/plak-cli` (set `PLAK_INSTALL_SKILL=0` to opt out). `plak update` also refreshes the local dashboard, HTML editor and Adminer theme, so the new UI appears without a separate `plak reload`. On Homebrew, `plak update` delegates the CLI update to `brew upgrade plak-cli`, refreshes the global skill and then reloads the UI; `brew upgrade plak-cli` followed by `plak reload` remains the manual path.
 
 Install the Plak agent skill for Codex, Claude Code, OpenCode, Hermes, Pi, or the global agent skills directory:
 
@@ -142,7 +144,7 @@ plak skill install global
 plak skill install all
 ```
 
-`all` installs agent-specific targets only (`codex`, `claude-code`, `opencode`, `hermes`, and `pi`). Use `global` explicitly to install into `~/.agents/skills`.
+`all` installs agent-specific targets only (`codex`, `claude-code`, `opencode`, `hermes`, and `pi`). The universal installer and `plak update` refresh `global` automatically; run `plak skill install global` manually after a direct Homebrew install/upgrade or to also refresh the wp-mcp companion.
 
 In WSL, `plak skill install` installs in both the WSL home and the Windows
 user profile for `codex`, `claude-code`, `opencode`, and `global`, so agents
@@ -166,7 +168,7 @@ For local development, Plak can also install/check the local site stack:
 ### PHP runtime security
 
 Sites are served by PHP embedded in FrankenPHP, not by the host `php` and not
-by the Bash CLI. `plak install` and `plak upgrade` probe that embedded PHP and
+by the Bash CLI. `plak install` and `plak update` probe that embedded PHP and
 verify it before replacing the runtime; `plak health php` reports the effective
 CLI and web versions and whether they include the fixes for
 CVE-2026-109618/CVE-2026-109619 (PHP 8.5.12, 8.4.27, 8.3.36 or 8.2.35):
@@ -177,7 +179,7 @@ plak health php --json
 ```
 
 Updating `plak-cli` with Homebrew or patching the host PHP does not patch the
-runtime that serves sites. `plak upgrade` updates the owning channel, validates
+runtime that serves sites. `plak update` updates the owning channel, validates
 the artifact, replaces it atomically and restarts the service; a Caddy reload
 alone keeps the old PHP process. On macOS, a standalone static binary in the
 Homebrew prefix is not mistaken for a `frankenphp` formula: Plak only uses
@@ -467,7 +469,7 @@ plak lan <enable|disable|status|trust> [site]
 plak tailscale <enable|disable|status>
 plak wsl-hosts
 plak trust
-plak upgrade
+plak update
 ```
 
 ### SSH Remotes

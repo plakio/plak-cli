@@ -22,6 +22,12 @@ for prompt in agent-setup/cli/prompt.md agent-setup/panel/prompt.md; do
     grep -q 'systemd' "$prompt" || fail "$prompt lacks systemd check"
 done
 
+for prompt in agent-setup/cli/prompt.md agent-setup/panel/prompt.md; do
+    grep -qF 'plak skill install global' "$prompt" || fail "$prompt lacks global skill refresh"
+    grep -qF '.agents/skills/plak-cli/SKILL.md' "$prompt" || fail "$prompt lacks global skill path"
+    grep -qF '%USERPROFILE%\.agents\skills\plak-cli\SKILL.md' "$prompt" || fail "$prompt lacks Windows global skill path"
+done
+
 grep -q 'Docker is \*\*not\*\*' docs/windows.md || fail "windows doc lacks Docker clarification"
 grep -q 'Ubuntu 24.04' docs/windows.md || fail "windows doc lacks Ubuntu"
 grep -q 'plak trust' docs/windows.md || fail "windows doc lacks trust"

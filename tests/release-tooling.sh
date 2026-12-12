@@ -8,7 +8,7 @@
 # v<version> tag, the Homebrew tap update, and a notes-only GitHub Release.
 # The release script itself must not create release pages or delete tags; a
 # separate workflow creates the notes page from the tag. The universal
-# installer and plak upgrade must install only from stable tags (never main
+# installer and plak update must install only from stable tags (never main
 # or releases/latest).
 
 set -euo pipefail
@@ -73,12 +73,12 @@ grep -Fq 'TAG="${INPUT_TAG:-$REF_TAG}"' "$NOTES_WORKFLOW" \
 grep -Fq 'TAG="v${TAG#v}"' "$NOTES_WORKFLOW" \
     || fail "$NOTES_WORKFLOW does not normalize the tag prefix"
 
-# The universal installer and plak upgrade use the stable tag channel, never
+# The universal installer and plak update use the stable tag channel, never
 # main or releases/latest. Both must resolve tags and stage atomically.
 for file in install.sh shared/release; do
     grep -Fq "$STABLE_API" "$file" || fail "$file does not call the tags API"
 done
-for file in install.sh commands/site/upgrade; do
+for file in install.sh commands/site/update; do
     grep -Fq 'plak_release_resolve_latest_tag' "$file" || fail "$file does not resolve a stable tag"
     grep -Fq 'plak_release_validate_script' "$file" || fail "$file does not validate the downloaded script"
     grep -Fq 'mktemp' "$file" || fail "$file does not use mktemp"
@@ -92,17 +92,17 @@ for file in install.sh commands/site/upgrade; do
         fail "$file still uses the fixed /tmp/plak.sh.latest path"
     fi
 done
-grep -Fq 'plak_release_script_url' commands/site/upgrade \
-    || fail "plak upgrade does not download from the selected tag"
+grep -Fq 'plak_release_script_url' commands/site/update \
+    || fail "plak update does not download from the selected tag"
 
-# The upgrade helper runs under `if !`, which suppresses `set -e` inside it:
+# The update helper runs under `if !`, which suppresses `set -e` inside it:
 # every staging step (including chmod) must be checked explicitly, or a failed
 # chmod would swap in a non-executable file while reporting success.
-if grep -Eq '^[[:space:]]*chmod [^|&]*"\$temp_script"' commands/site/upgrade; then
-    fail "plak upgrade has an unchecked chmod on the staged script"
+if grep -Eq '^[[:space:]]*chmod [^|&]*"\$temp_script"' commands/site/update; then
+    fail "plak update has an unchecked chmod on the staged script"
 fi
-grep -Fq 'if ! chmod 755 "$temp_script"' commands/site/upgrade \
-    || fail "plak upgrade does not check the staging chmod explicitly"
+grep -Fq 'if ! chmod 755 "$temp_script"' commands/site/update \
+    || fail "plak update does not check the staging chmod explicitly"
 
 # The tag artifact is compiled before the tag exists, so Homebrew (tag archive)
 # and the universal channel (tag plak.sh) receive the same release source.

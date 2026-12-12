@@ -159,7 +159,7 @@ git push origin main
 echo "==> Creating and pushing tag $TAG"
 # The tag is the publication channel. A separate GitHub Actions workflow
 # creates a supplementary GitHub Release page with generated notes; it is not
-# used by Homebrew, install.sh or plak upgrade.
+# used by Homebrew, install.sh or plak update.
 git tag "$TAG"
 git push origin "$TAG"
 

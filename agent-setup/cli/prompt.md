@@ -102,11 +102,20 @@ the personal and shared accounts with `plak panel accounts --json`. Use the
 returned id with `--account ID`; never guess it. Shared purchases and linking
 follow the panel onboarding at `https://plak.io/agent-setup/prompt.md`.
 
-Install the matching Plak agent skill so future sessions use this CLI version:
+The universal installer installs/refreshes the global Plak agent skill
+automatically at `~/.agents/skills/plak-cli/SKILL.md`. On Windows, the
+bootstrapper runs that installer inside Ubuntu as the normal Linux user, so
+`global` also writes `%USERPROFILE%\.agents\skills\plak-cli\SKILL.md` for native
+Windows agents. Verify those files exist. If either is missing or stale, run
+the command below inside the Linux/WSL environment where `plak` runs:
 
 ```bash
-plak skill install <codex|claude-code|opencode|hermes|pi|global>
+plak skill install global
 ```
+
+If the user's harness does not read the global skills directory, additionally
+install its matching target (`codex`, `claude-code`, `opencode`, `hermes`, or
+`pi`) with `plak skill install <target>`.
 
 ## 4. Create the WordPress site
 
@@ -144,6 +153,8 @@ resolve, stop and report the commands and errors.
 Tell the user:
 
 - the Plak version and site name,
+- whether the global agent skill was verified at `~/.agents/skills/plak-cli/SKILL.md`
+  (and at `%USERPROFILE%\.agents\skills\plak-cli\SKILL.md` on WSL),
 - the site URL and dashboard URL,
 - the admin user and one-time login URL, marked as sensitive,
 - how to stop and start the stack with `plak disable` and `plak enable`.

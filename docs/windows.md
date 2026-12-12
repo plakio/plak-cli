@@ -95,6 +95,17 @@ plak status --json
 Do not pass PowerShell here-strings to Bash. Run the commands in the WSL shell;
 CRLF line endings produce `bash\r: command not found`.
 
+The Windows bootstrapper (`irm https://plak.sh/install.ps1 | iex`) prepares
+WSL2/Ubuntu and then runs this same universal installer inside Ubuntu as the
+normal Linux user. The installer also installs/refreshes the global agent
+skill at `~/.agents/skills/plak-cli/SKILL.md`; on WSL, `global` also writes
+`%USERPROFILE%\.agents\skills\plak-cli\SKILL.md` for native Windows agents.
+Verify both paths when applicable. If either is missing, run inside Ubuntu:
+
+```bash
+plak skill install global
+```
+
 ## 5. Create a site and trust the certificate
 
 ```bash

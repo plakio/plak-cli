@@ -90,7 +90,7 @@ plak status
 
 `plak version` must report `0.4.101` or newer. That version is required for
 `plak connect --billing`, shared-account discovery and the server purchase
-flow. If it is older, run `plak upgrade` or repeat the installer before
+flow. If it is older, run `plak update` or repeat the installer before
 continuing.
 
 `plak status` must show `found` for gum, frankenphp, mariadb, mailpit and wp.
@@ -176,18 +176,26 @@ explain the reconnect/manual-key options.
 If the token is invalid, expired or revoked, reconnect with `plak connect`;
 do not try to repair or edit the stored credential manually.
 
-## 6. Install the agent skill
+## 6. Verify the agent skill
 
-Ask which harness the user is using, then install the matching Plak agent
-skill so future sessions know the CLI and purchase safety contract:
+The universal installer installs/refreshes the global Plak agent skill
+automatically at `~/.agents/skills/plak-cli/SKILL.md`, and `plak update` does
+the same after updating the CLI. On Windows, the bootstrapper runs the
+universal installer inside Ubuntu as the normal Linux user, so `global` also
+writes `%USERPROFILE%\.agents\skills\plak-cli\SKILL.md` for native Windows
+agents.
+
+Verify those files exist. If either is missing or stale, run this command
+inside the Linux/WSL environment where `plak` runs:
 
 ```bash
-plak skill install <codex|claude-code|opencode|hermes|pi|global>
+plak skill install global
 ```
 
-Use `global` for a generic skill or when the harness is unknown. This only
-writes the skill file; it does not change the panel. If the user does not want
-it, skip it and mention that it can be installed later with `plak skill install`.
+If the user's harness does not read the global skills directory, additionally
+install its matching target (`codex`, `claude-code`, `opencode`, `hermes`, or
+`pi`) with `plak skill install <target>`. This only writes local skill files;
+it does not change the panel.
 
 ## 7. Inspect the account
 
@@ -273,7 +281,8 @@ Tell the user:
 
 - the Plak version and local stack status,
 - the connected panel URL, account, scopes and whether purchases are available,
-- whether the agent skill was installed,
+- whether the global agent skill was verified at `~/.agents/skills/plak-cli/SKILL.md`
+  (and at `%USERPROFILE%\.agents\skills\plak-cli\SKILL.md` on WSL),
 - the panel sites and servers found,
 - the local site created, if any, with its URL and dashboard,
 - the next step they chose, or that nothing was changed.

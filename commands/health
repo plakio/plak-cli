@@ -168,7 +168,7 @@ plak_health_php() {
         vulnerable)
             echo "Result:       VULNERABLE. PHP ${version:-unknown} is below the upstream"
             echo '              fixed release and this channel has no accredited backport.'
-            echo "              Run 'plak upgrade' before serving sites."
+            echo "              Run 'plak update' before serving sites."
             ;;
         unverified)
             if [ "$channel" = ambiguous ]; then
