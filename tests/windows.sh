@@ -23,7 +23,9 @@ for prompt in agent-setup/cli/prompt.md agent-setup/panel/prompt.md; do
 done
 
 for prompt in agent-setup/cli/prompt.md agent-setup/panel/prompt.md; do
-    grep -qF 'plak skill install global' "$prompt" || fail "$prompt lacks global skill refresh"
+    grep -qF 'plak skill install' "$prompt" || fail "$prompt lacks global skill refresh"
+    if grep -qF 'plak skill install global' "$prompt"; then fail "$prompt still uses the legacy global argument"; fi
+    if grep -qF 'plak skill install <target>' "$prompt"; then fail "$prompt still instructs concrete skill targets"; fi
     grep -qF '.agents/skills/plak-cli/SKILL.md' "$prompt" || fail "$prompt lacks global skill path"
     grep -qF '%USERPROFILE%\.agents\skills\plak-cli\SKILL.md' "$prompt" || fail "$prompt lacks Windows global skill path"
 done

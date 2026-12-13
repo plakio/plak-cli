@@ -40,50 +40,48 @@ curl() {
 source ./plak.sh >/dev/null
 IS_WSL=true
 
-plak_skill_install opencode > "$tmpdir/opencode.out"
-[ -f "$HOME/.config/opencode/skills/plak-cli/SKILL.md" ] ||
-    fail 'Linux opencode skill was not installed'
-[ -f "$PLAK_WINDOWS_HOME/.config/opencode/skills/plak-cli/SKILL.md" ] ||
-    fail 'Windows opencode skill was not installed'
+plak_skill_install > "$tmpdir/global.out"
+[ -f "$HOME/.agents/skills/plak-cli/SKILL.md" ] ||
+    fail 'Linux global skill was not installed'
+[ -f "$PLAK_WINDOWS_HOME/.agents/skills/plak-cli/SKILL.md" ] ||
+    fail 'Windows global skill was not installed'
 grep -q '^## Native Windows host with Plak in WSL$' \
-    "$PLAK_WINDOWS_HOME/.config/opencode/skills/plak-cli/SKILL.md" ||
+    "$PLAK_WINDOWS_HOME/.agents/skills/plak-cli/SKILL.md" ||
     fail 'Windows skill lacks the WSL execution note'
-[ -f "$PLAK_WINDOWS_HOME/.config/opencode/skills/wp-mcp/SKILL.md" ] ||
+[ -f "$HOME/.agents/skills/wp-mcp/SKILL.md" ] ||
+    fail 'Linux wp-mcp companion skill was not installed'
+[ -f "$PLAK_WINDOWS_HOME/.agents/skills/wp-mcp/SKILL.md" ] ||
     fail 'Windows wp-mcp companion skill was not installed'
 grep -q '^## Native Windows host with Plak in WSL$' \
-    "$PLAK_WINDOWS_HOME/.config/opencode/skills/wp-mcp/SKILL.md" ||
+    "$PLAK_WINDOWS_HOME/.agents/skills/wp-mcp/SKILL.md" ||
     fail 'Windows wp-mcp companion lacks the WSL execution note'
+[ ! -e "$HOME/.config/opencode/skills/plak-cli/SKILL.md" ] ||
+    fail 'global install wrote to a concrete target path'
 
 # Idempotent: re-running must not duplicate the appended Windows section.
-plak_skill_install opencode >/dev/null
+plak_skill_install >/dev/null
 [ "$(grep -c '^## Native Windows host with Plak in WSL$' \
-    "$PLAK_WINDOWS_HOME/.config/opencode/skills/plak-cli/SKILL.md")" = 1 ] ||
+    "$PLAK_WINDOWS_HOME/.agents/skills/plak-cli/SKILL.md")" = 1 ] ||
     fail 'Windows skill note was duplicated on reinstall'
 
 # --no-windows keeps the install local even in WSL.
-plak_skill_install --no-windows claude-code >/dev/null
-[ -f "$HOME/.claude/skills/plak-cli/SKILL.md" ] ||
-    fail 'Linux claude-code skill was not installed'
-[ ! -e "$PLAK_WINDOWS_HOME/.claude/skills/plak-cli/SKILL.md" ] ||
-    fail '--no-windows wrote the claude-code skill to Windows'
-
-# Current Codex discovery root is ~/.agents/skills, in both environments.
-plak_skill_install codex >/dev/null
+rm -rf "$PLAK_WINDOWS_HOME/.agents/skills/plak-cli" "$PLAK_WINDOWS_HOME/.agents/skills/wp-mcp"
+plak_skill_install --no-windows >/dev/null
 [ -f "$HOME/.agents/skills/plak-cli/SKILL.md" ] ||
-    fail 'Linux codex skill was not installed under .agents/skills'
-[ -f "$PLAK_WINDOWS_HOME/.agents/skills/plak-cli/SKILL.md" ] ||
-    fail 'Windows codex skill was not installed under .agents/skills'
-[ -f "$PLAK_WINDOWS_HOME/.agents/skills/wp-mcp/SKILL.md" ] ||
-    fail 'Windows codex wp-mcp companion was not installed under .agents/skills'
+    fail 'Linux global skill was not installed with --no-windows'
+[ ! -e "$PLAK_WINDOWS_HOME/.agents/skills/plak-cli/SKILL.md" ] ||
+    fail '--no-windows wrote the global skill to Windows'
 
-# Hermes has no verified Windows discovery path: install locally and warn.
-plak_skill_install hermes > "$tmpdir/hermes.out"
-[ -f "$HOME/.hermes/skills/plak-cli/SKILL.md" ] ||
-    fail 'Linux hermes skill was not installed'
-[ ! -e "$PLAK_WINDOWS_HOME/.hermes/skills/plak-cli/SKILL.md" ] ||
-    fail 'hermes was written to an unverified Windows path'
-grep -q 'not verified for hermes' "$tmpdir/hermes.out" ||
-    fail 'hermes Windows skip was not reported'
+# The legacy global argument is still accepted; concrete targets are not.
+rm -rf "$HOME/.agents/skills/plak-cli"
+plak_skill_install global >/dev/null
+[ -f "$HOME/.agents/skills/plak-cli/SKILL.md" ] ||
+    fail 'legacy global skill argument stopped working'
+if plak_skill_install opencode >/dev/null 2>&1; then
+    fail 'concrete skill target was accepted'
+fi
+[ ! -e "$HOME/.config/opencode/skills/plak-cli/SKILL.md" ] ||
+    fail 'rejected concrete target wrote a skill file'
 
 # Detect USERPROFILE with cmd.exe/wslpath, including CRLF and spaces.
 mkdir -p "$tmpdir/detect-bin"
@@ -108,8 +106,8 @@ detected=$(plak_skill_windows_home)
 # No interop: install Linux only, and say so clearly.
 IS_WSL=true
 PATH="/usr/bin:/bin"
-plak_skill_install opencode > "$tmpdir/no-windows.out" 2>&1
-[ -f "$HOME/.config/opencode/skills/plak-cli/SKILL.md" ] ||
+plak_skill_install > "$tmpdir/no-windows.out" 2>&1
+[ -f "$HOME/.agents/skills/plak-cli/SKILL.md" ] ||
     fail 'Linux install stopped when Windows was unreachable'
 grep -q 'Windows user profile is not reachable' "$tmpdir/no-windows.out" ||
     fail 'unreachable Windows profile was not reported'

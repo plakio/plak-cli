@@ -298,9 +298,9 @@ if ($code -ne 0) {
 }
 
 Write-Step 'Installing the global Plak agent skill'
-$code = Invoke-Wsl -Distro $distro -User $linuxUser -Command 'plak skill install --no-companion global'
+$code = Invoke-Wsl -Distro $distro -User $linuxUser -Command 'plak skill install --no-companion'
 if ($code -ne 0) {
-    Stop-Setup "Global Plak skill installation failed. Open Ubuntu with 'wsl -d $distro' and run: plak skill install global"
+    Stop-Setup "Global Plak skill installation failed. Open Ubuntu with 'wsl -d $distro' and run: plak skill install"
 }
 Write-Ok 'Global Plak skill installed in WSL and, when reachable, in the Windows user profile.'
 

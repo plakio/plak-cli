@@ -59,7 +59,7 @@ brew install plak-cli
 Update a Homebrew install with `plak update`: it repairs the keg link if
 needed, runs `brew upgrade plak-cli`, refreshes the global agent skill and
 then refreshes the local UI. For a direct `brew install`/`brew upgrade`, run
-`plak skill install global` afterwards (the formula caveat says so). You can
+`plak skill install` afterwards (the formula caveat says so). You can
 also update manually with `brew upgrade plak-cli` followed by `plak reload`.
 If an older standalone upgrade replaced the Homebrew symlink with a regular
 file, `plak update` repairs it automatically; `brew link --overwrite plak-cli`
@@ -126,37 +126,25 @@ CLI, connects the machine to the panel, and verifies the account.
 
 The installer and `plak update` use the newest stable `vX.Y.Z` Git tag. They validate the downloaded script against that tag's embedded version and never install unreleased commits from `main`. If the tag cannot be resolved or validated, the existing installation is left untouched. On macOS arm64 the installer uses `/opt/homebrew/bin` only when that directory is already on `PATH`; otherwise it installs to `/usr/local/bin`. If the destination is not on `PATH`, it prints the line to add. See [docs/homebrew.md](docs/homebrew.md#stable-channel-selection-rules) for selection and failure behavior. The universal installer and `plak update` also install/refresh the global Plak agent skill at `~/.agents/skills/plak-cli` (set `PLAK_INSTALL_SKILL=0` to opt out). `plak update` also refreshes the local dashboard, HTML editor and Adminer theme, so the new UI appears without a separate `plak reload`. On Homebrew, `plak update` delegates the CLI update to `brew upgrade plak-cli`, refreshes the global skill and then reloads the UI; `brew upgrade plak-cli` followed by `plak reload` remains the manual path.
 
-Install the Plak agent skill for Codex, Claude Code, OpenCode, Hermes, Pi, or the global agent skills directory:
+Install or refresh the global Plak agent skill:
 
 ```bash
 plak skill install
 ```
 
-For scripted setup:
-
-```bash
-plak skill install codex
-plak skill install claude-code
-plak skill install opencode
-plak skill install hermes
-plak skill install pi
-plak skill install global
-plak skill install all
-```
-
-`all` installs agent-specific targets only (`codex`, `claude-code`, `opencode`, `hermes`, and `pi`). The universal installer and `plak update` refresh `global` automatically; run `plak skill install global` manually after a direct Homebrew install/upgrade or to also refresh the wp-mcp companion.
+The universal installer and `plak update` refresh it automatically; run
+`plak skill install` manually after a direct Homebrew install/upgrade or to
+also refresh the wp-mcp companion. Use `--no-companion` to install only the
+Plak skill.
 
 In WSL, `plak skill install` installs in both the WSL home and the Windows
-user profile for `codex`, `claude-code`, `opencode`, and `global`, so agents
-running natively on Windows can discover the skill. Use `--no-windows` (or
-`PLAK_SKILL_NO_WINDOWS=1`) to keep the install local. Windows discovery is not
-verified for Hermes and Pi; those targets install only in WSL. If Windows is
-not reachable, Plak installs locally and says so.
+user profile, so agents running natively on Windows can discover the skill.
+Use `--no-windows` (or `PLAK_SKILL_NO_WINDOWS=1`) to keep the install local.
+If Windows is not reachable, Plak installs locally and says so.
 
-Codex now uses its current user discovery root, `~/.agents/skills`. The Windows
-copy includes a short note explaining how to invoke Plak through
+The Windows copy includes a short note explaining how to invoke Plak through
 `wsl.exe -d <distribution> -- bash -lc 'plak ...'`. See
-[agent skills from WSL](docs/skills-wsl.md) for the destination table,
+[agent skills from WSL](docs/skills-wsl.md) for destinations,
 `PLAK_WINDOWS_HOME`, and limitations.
 
 For local development, Plak can also install/check the local site stack:

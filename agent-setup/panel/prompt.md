@@ -181,21 +181,13 @@ do not try to repair or edit the stored credential manually.
 The universal installer installs/refreshes the global Plak agent skill
 automatically at `~/.agents/skills/plak-cli/SKILL.md`, and `plak update` does
 the same after updating the CLI. On Windows, the bootstrapper runs the
-universal installer inside Ubuntu as the normal Linux user, so `global` also
-writes `%USERPROFILE%\.agents\skills\plak-cli\SKILL.md` for native Windows
-agents.
+universal installer inside Ubuntu as the normal Linux user, so the same
+install also writes `%USERPROFILE%\.agents\skills\plak-cli\SKILL.md` for
+native Windows agents.
 
-Verify those files exist. If either is missing or stale, run this command
-inside the Linux/WSL environment where `plak` runs:
-
-```bash
-plak skill install global
-```
-
-If the user's harness does not read the global skills directory, additionally
-install its matching target (`codex`, `claude-code`, `opencode`, `hermes`, or
-`pi`) with `plak skill install <target>`. This only writes local skill files;
-it does not change the panel.
+Verify those files exist. If either is missing or stale, run
+`plak skill install` inside the Linux/WSL environment where `plak` runs.
+This only writes local skill files; it does not change the panel.
 
 ## 7. Inspect the account
 

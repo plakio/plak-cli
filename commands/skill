@@ -9,18 +9,9 @@ PLAK_WPMCP_SKILL_RAW_BASE="${PLAK_WPMCP_SKILL_RAW_BASE:-https://raw.githubuserco
 
 # Destination used by wp-mcp-cli's own `skill install` for a target.
 plak_skill_wpmcp_path() {
-    local target="$1" home_root="${2:-$HOME}" config_root
-    if [ "$home_root" = "$HOME" ]; then
-        config_root="${XDG_CONFIG_HOME:-$HOME/.config}"
-    else
-        config_root="$home_root/.config"
-    fi
+    local target="$1" home_root="${2:-$HOME}"
     case "$target" in
-        codex|global) echo "$home_root/.agents/skills/$PLAK_WPMCP_SKILL_NAME/SKILL.md" ;;
-        claude-code|claude) echo "$home_root/.claude/skills/$PLAK_WPMCP_SKILL_NAME/SKILL.md" ;;
-        opencode) echo "$config_root/opencode/skills/$PLAK_WPMCP_SKILL_NAME/SKILL.md" ;;
-        hermes) echo "$home_root/.hermes/skills/$PLAK_WPMCP_SKILL_NAME/SKILL.md" ;;
-        pi) echo "$home_root/.pi/skills/$PLAK_WPMCP_SKILL_NAME/SKILL.md" ;;
+        global|codex) echo "$home_root/.agents/skills/$PLAK_WPMCP_SKILL_NAME/SKILL.md" ;;
         *) return 1 ;;
     esac
 }
@@ -65,27 +56,20 @@ plak_skill_install_wpmcp_companion() {
 plak_skill_help() {
     cat <<'HELP'
 Usage:
-  plak skill install [--no-windows] [--no-companion] [codex|claude-code|opencode|hermes|pi|global|all]
+  plak skill install [--no-windows] [--no-companion]
   plak skill help
 
-Installs the Plak CLI agent skill for supported coding agents.
+Installs or refreshes the Plak CLI agent skill in the global skills
+directory:
 
-Targets:
-  codex        ~/.agents/skills/plak-cli/SKILL.md
-  claude-code  ~/.claude/skills/plak-cli/SKILL.md
-  opencode     ~/.config/opencode/skills/plak-cli/SKILL.md
-  hermes       ~/.hermes/skills/plak-cli/SKILL.md
-  pi           ~/.pi/agent/skills/plak-cli/SKILL.md
-  global       ~/.agents/skills/plak-cli/SKILL.md
-  all          Install for every agent-specific target (does not include global)
+  ~/.agents/skills/plak-cli/SKILL.md
 
-In WSL, install also writes to the Windows user profile for codex,
-claude-code, opencode and global so native Windows agents can find it.
-Use --no-windows (or PLAK_SKILL_NO_WINDOWS=1) to install only in WSL.
-Set PLAK_WINDOWS_HOME to override the detected Windows profile.
-Hermes and Pi Windows discovery is not verified; they install only in WSL.
+In WSL, install also writes to the Windows user profile
+(%USERPROFILE%\.agents\skills\plak-cli\SKILL.md) so native Windows agents
+can find it. Use --no-windows (or PLAK_SKILL_NO_WINDOWS=1) to install only
+in WSL. Set PLAK_WINDOWS_HOME to override the detected Windows profile.
 Use --no-companion to install only the Plak skill (the installer and
-plak update use it for their automatic global refresh).
+plak update use it for their automatic refresh).
 HELP
 }
 
@@ -143,38 +127,16 @@ plak_skill_windows_home() {
 }
 
 plak_skill_target_path() {
-    local target="$1" home_root="${2:-$HOME}" config_root
-    if [ "$home_root" = "$HOME" ]; then
-        config_root="${XDG_CONFIG_HOME:-$HOME/.config}"
-    else
-        config_root="$home_root/.config"
-    fi
+    local target="$1" home_root="${2:-$HOME}"
     case "$target" in
-        codex|global) echo "$home_root/.agents/skills/$PLAK_SKILL_NAME" ;;
-        claude-code|claude) echo "$home_root/.claude/skills/$PLAK_SKILL_NAME" ;;
-        opencode) echo "$config_root/opencode/skills/$PLAK_SKILL_NAME" ;;
-        hermes) echo "$home_root/.hermes/skills/$PLAK_SKILL_NAME" ;;
-        pi) echo "$home_root/.pi/agent/skills/$PLAK_SKILL_NAME" ;;
+        global|codex) echo "$home_root/.agents/skills/$PLAK_SKILL_NAME" ;;
         *) return 1 ;;
     esac
 }
 
 plak_skill_windows_supported() {
     case "$1" in
-        codex|claude-code|opencode|global) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-plak_skill_normalize_target() {
-    case "$1" in
-        codex|openai|openai-codex) echo "codex" ;;
-        claude|claude-code|claudecode) echo "claude-code" ;;
-        opencode|open-code) echo "opencode" ;;
-        hermes) echo "hermes" ;;
-        pi) echo "pi" ;;
-        global|agents|agent) echo "global" ;;
-        all) echo "all" ;;
+        global|codex) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -268,111 +230,36 @@ plak_skill_install_target() {
     fi
 }
 
-plak_skill_prompt_targets() {
-    local selected input tty="/dev/tty"
-
-    if plak_command_exists gum && [ -r "$tty" ] && [ -w "$tty" ]; then
-        selected=$(gum choose \
-            --no-limit \
-            --height 8 \
-            --header "Which agents do you use? Space to select, Enter to install." \
-            codex \
-            claude-code \
-            opencode \
-            hermes \
-            pi \
-            global \
-            all < "$tty")
-        [ -n "$selected" ] || return 1
-        if printf '%s\n' "$selected" | grep -qx 'all'; then
-            printf '%s\n' codex claude-code opencode hermes pi
-            printf '%s\n' "$selected" | grep -vx 'all'
-        else
-            printf '%s\n' "$selected"
-        fi
-        return 0
-    fi
-
-    {
-        echo "Which agents do you use? Enter one or more numbers separated by commas:"
-        echo "  1) codex"
-        echo "  2) claude-code"
-        echo "  3) opencode"
-        echo "  4) hermes"
-        echo "  5) pi"
-        echo "  6) global"
-        echo "  7) all"
-        printf "> "
-    } > "$tty" 2>/dev/null || {
-        echo "Which agents do you use? Enter one or more numbers separated by commas:" >&2
-        echo "  1) codex" >&2
-        echo "  2) claude-code" >&2
-        echo "  3) opencode" >&2
-        echo "  4) hermes" >&2
-        echo "  5) pi" >&2
-        echo "  6) global" >&2
-        echo "  7) all" >&2
-        printf "> " >&2
-    }
-
-    if [ -r "$tty" ]; then
-        read -r input < "$tty"
-    else
-        read -r input
-    fi
-
-    case ",$input," in *",7,"*) printf '%s\n' codex claude-code opencode hermes pi ;; esac
-    case ",$input," in *",1,"*) echo "codex" ;; esac
-    case ",$input," in *",2,"*) echo "claude-code" ;; esac
-    case ",$input," in *",3,"*) echo "opencode" ;; esac
-    case ",$input," in *",4,"*) echo "hermes" ;; esac
-    case ",$input," in *",5,"*) echo "pi" ;; esac
-    case ",$input," in *",6,"*) echo "global" ;; esac
-}
-
 plak_skill_install() {
-    local targets=() arg normalized target failed=false
+    local targets=(global) arg target failed=false
     local install_windows=true install_companion=true windows_home=""
 
     [ "${PLAK_SKILL_NO_WINDOWS:-0}" = "1" ] && install_windows=false
 
-    if [ "$#" -eq 0 ]; then
-        while IFS= read -r target; do
-            [ -n "$target" ] && targets+=("$target")
-        done < <(plak_skill_prompt_targets)
-    else
-        for arg in "$@"; do
-            case "$arg" in
-                --help|-h)
-                    plak_skill_help
-                    return 0
-                    ;;
-                --no-windows)
-                    install_windows=false
-                    ;;
-                --no-companion)
-                    install_companion=false
-                    ;;
-                *)
-                    if ! normalized=$(plak_skill_normalize_target "$arg"); then
-                        plak_ui_error "Unknown skill target: $arg"
-                        plak_skill_help
-                        return 1
-                    fi
-                    if [ "$normalized" = "all" ]; then
-                        targets+=(codex claude-code opencode hermes pi)
-                    else
-                        targets+=("$normalized")
-                    fi
-                    ;;
-            esac
-        done
-    fi
-
-    if [ "${#targets[@]}" -eq 0 ]; then
-        plak_ui_warn "No agent selected."
-        return 0
-    fi
+    for arg in "$@"; do
+        case "$arg" in
+            --help|-h)
+                plak_skill_help
+                return 0
+                ;;
+            --no-windows)
+                install_windows=false
+                ;;
+            --no-companion)
+                install_companion=false
+                ;;
+            global|agents|agent)
+                # Legacy spelling from Plak <= 0.4.103; the global skill is
+                # now the only (and default) target.
+                ;;
+            *)
+                plak_ui_error "Unknown argument: $arg"
+                plak_ui_error "Use 'plak skill install' to install the global skill."
+                plak_skill_help
+                return 1
+                ;;
+        esac
+    done
 
     if [ "$install_windows" = true ] &&
         { [ "${IS_WSL:-false}" = true ] || [ -n "${PLAK_WINDOWS_HOME:-}" ]; }; then

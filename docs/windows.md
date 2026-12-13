@@ -103,7 +103,7 @@ skill at `~/.agents/skills/plak-cli/SKILL.md`; on WSL, `global` also writes
 Verify both paths when applicable. If either is missing, run inside Ubuntu:
 
 ```bash
-plak skill install global
+plak skill install
 ```
 
 ## 5. Create a site and trust the certificate

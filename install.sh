@@ -796,9 +796,9 @@ plak_installer_install_global_skill() {
     fi
 
     echo "Installing the global Plak agent skill..."
-    if ! "$destination" skill install --no-companion global; then
+    if ! "$destination" skill install --no-companion; then
         echo "Warning: could not install the global Plak agent skill." >&2
-        echo "Run: $destination skill install global" >&2
+        echo "Run: $destination skill install" >&2
     fi
     return 0
 }

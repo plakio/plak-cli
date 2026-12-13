@@ -363,25 +363,33 @@ exit 0
 WPMCP
 chmod +x "$HOME/.local/bin/wp-mcp"
 : > "$WPMCP_LOG"
-./plak.sh skill install --no-windows opencode >/dev/null 2>&1 || fail 'skill install failed'
-grep -q 'skill install opencode' "$WPMCP_LOG" || fail 'wp-mcp companion skill was not delegated for the selected target'
-[ ! -e "$HOME/.codex/skills/wp-mcp/SKILL.md" ] || fail 'wrote the wp-mcp skill to an unselected target'
+./plak.sh skill install --no-windows >/dev/null 2>&1 || fail 'skill install failed'
+grep -q 'skill install global' "$WPMCP_LOG" || fail 'wp-mcp companion skill was not delegated for the global target'
+[ -f "$HOME/.agents/skills/plak-cli/SKILL.md" ] || fail 'global Plak skill file missing'
+[ ! -e "$HOME/.config/opencode/skills/plak-cli/SKILL.md" ] || fail 'skill install wrote to a concrete target path'
 
 # --- skill companion: pinned fallback download when wp-mcp is absent --------
 rm -f "$HOME/.local/bin/wp-mcp"
 hash -r
 : > "$CURL_LOG"
-./plak.sh skill install --no-windows opencode >/dev/null 2>&1 || fail 'skill install fallback failed'
-[ -f "$HOME/.config/opencode/skills/wp-mcp/SKILL.md" ] || fail 'wp-mcp skill fallback file missing'
+./plak.sh skill install --no-windows >/dev/null 2>&1 || fail 'skill install fallback failed'
+[ -f "$HOME/.agents/skills/wp-mcp/SKILL.md" ] || fail 'wp-mcp skill fallback file missing'
 grep -q 'wp-mcp-cli/v0.1.9/skills/wp-mcp/SKILL.md' "$CURL_LOG" || fail 'wp-mcp skill fallback was not pinned to a release'
-[ ! -e "$HOME/.codex/skills/wp-mcp/SKILL.md" ] || fail 'fallback wrote to an unselected target'
+[ ! -e "$HOME/.config/opencode/skills/wp-mcp/SKILL.md" ] || fail 'fallback wrote to a concrete target path'
 
 # --- skill companion: --no-companion installs only the Plak skill -----------
-rm -f "$HOME/.config/opencode/skills/wp-mcp/SKILL.md"
+rm -f "$HOME/.agents/skills/wp-mcp/SKILL.md"
 : > "$WPMCP_LOG"
-./plak.sh skill install --no-windows --no-companion opencode >/dev/null 2>&1 || fail 'skill install --no-companion failed'
-[ -f "$HOME/.config/opencode/skills/plak-cli/SKILL.md" ] || fail 'skill install --no-companion skipped the Plak skill'
-[ ! -e "$HOME/.config/opencode/skills/wp-mcp/SKILL.md" ] || fail '--no-companion still installed the wp-mcp companion'
+./plak.sh skill install --no-windows --no-companion >/dev/null 2>&1 || fail 'skill install --no-companion failed'
+[ -f "$HOME/.agents/skills/plak-cli/SKILL.md" ] || fail 'skill install --no-companion skipped the Plak skill'
+[ ! -e "$HOME/.agents/skills/wp-mcp/SKILL.md" ] || fail '--no-companion still installed the wp-mcp companion'
 [ ! -s "$WPMCP_LOG" ] || fail '--no-companion delegated to wp-mcp-cli'
+
+# --- legacy global argument still works; concrete targets are rejected -----
+./plak.sh skill install --no-windows --no-companion global >/dev/null 2>&1 \
+    || fail 'legacy global skill argument was rejected'
+if ./plak.sh skill install --no-windows opencode >/dev/null 2>&1; then
+    fail 'concrete skill target was accepted'
+fi
 
 echo 'Agent regression tests passed.'

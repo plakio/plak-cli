@@ -105,17 +105,10 @@ follow the panel onboarding at `https://plak.io/agent-setup/prompt.md`.
 The universal installer installs/refreshes the global Plak agent skill
 automatically at `~/.agents/skills/plak-cli/SKILL.md`. On Windows, the
 bootstrapper runs that installer inside Ubuntu as the normal Linux user, so
-`global` also writes `%USERPROFILE%\.agents\skills\plak-cli\SKILL.md` for native
-Windows agents. Verify those files exist. If either is missing or stale, run
-the command below inside the Linux/WSL environment where `plak` runs:
-
-```bash
-plak skill install global
-```
-
-If the user's harness does not read the global skills directory, additionally
-install its matching target (`codex`, `claude-code`, `opencode`, `hermes`, or
-`pi`) with `plak skill install <target>`.
+the same install also writes `%USERPROFILE%\.agents\skills\plak-cli\SKILL.md`
+for native Windows agents. Verify those files exist. If either is missing or
+stale, run `plak skill install` inside the Linux/WSL environment where
+`plak` runs.
 
 ## 4. Create the WordPress site
 

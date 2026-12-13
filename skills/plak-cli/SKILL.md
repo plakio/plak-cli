@@ -59,26 +59,22 @@ terminal or configure passwordless sudo for the agent; do not store the
 password in the agent configuration. On Windows, run the command inside WSL
 with systemd enabled.
 
-The universal installer and `plak update` install/refresh the `global` skill
+The universal installer and `plak update` install/refresh the global skill
 automatically at `~/.agents/skills/plak-cli/SKILL.md` (set
 `PLAK_INSTALL_SKILL=0` to opt out). On Windows, install with the bootstrapper
 `irm https://plak.sh/install.ps1 | iex` in PowerShell; it runs the universal
 installer inside Ubuntu/WSL and refreshes the global skill there and in the
 Windows user profile. For a direct Homebrew install/upgrade, run
-`plak skill install global` afterwards (the formula caveat says so).
+`plak skill install` afterwards (the formula caveat says so).
 
-Install this skill for supported agents:
+To install or refresh this skill manually:
 
 ```bash
-plak skill install [--no-windows] [--no-companion] [codex|claude-code|opencode|hermes|pi|global|all]
+plak skill install [--no-windows] [--no-companion]
 ```
 
-On WSL, this also installs into the Windows user profile for `codex`,
-`claude-code`, `opencode`, and `global`, so native Windows agents can discover
-it. Use `--no-windows` to install only in WSL. Hermes and Pi are installed only
-in WSL because their Windows discovery paths are not verified.
-
-Hermes installs to `~/.hermes/skills/plak-cli/SKILL.md`.
+On WSL, this also installs into the Windows user profile so native Windows
+agents can discover it. Use `--no-windows` to install only in WSL.
 
 ## Agent-friendly interface
 

@@ -623,15 +623,15 @@ plak_site_update_install_global_skill() {
     [ -n "$skill_path" ] && [ -x "$skill_path" ] || skill_path="$install_path"
     if [ -z "$skill_path" ] || [ ! -x "$skill_path" ]; then
         echo "⚠️ Could not find the updated Plak binary to refresh the global agent skill." >&2
-        echo "   Run: plak skill install global" >&2
+        echo "   Run: plak skill install" >&2
         return 0
     fi
 
     echo ""
     echo "🤖 Installing the global Plak agent skill..."
-    if ! "$skill_path" skill install --no-companion global; then
+    if ! "$skill_path" skill install --no-companion; then
         echo "⚠️ Could not refresh the global Plak agent skill." >&2
-        echo "   Run: plak skill install global" >&2
+        echo "   Run: plak skill install" >&2
     fi
     return 0
 }
