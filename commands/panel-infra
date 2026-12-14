@@ -39,6 +39,12 @@ Usage:
     dns-update <record> --type T --name N --content C [--ttl N]
     dns-del <record> [--yes]
 
+  HTTPS / origin certificate (panel-managed ACME lineage):
+    site-https                       Show DNS, edge coverage and origin certificate
+    site-https-issue [--renew] [--wildcard] [--wait S] [--poll S]
+    site-https-operation <id> [--wait S] [--poll S]
+    (zone TLS settings: plak panel domains tls / tls-update)
+
   HTTP auth users (remote):
     authuser-list                    authuser-add --name N --password P [--path /]
     authuser-del <id> [--yes]
@@ -320,6 +326,9 @@ plak_panel_infra() {
         dns-del) plak_panel_infra_yes "$@"; plak_panel_infra_crud dns del ${INF_ARGS[@]+"${INF_ARGS[@]}"} ;;
         authuser-add) plak_panel_infra_add auth-users "$@" ;;
         authuser-del) plak_panel_infra_yes "$@"; plak_panel_infra_crud auth-users del ${INF_ARGS[@]+"${INF_ARGS[@]}"} ;;
+        site-https|site-https-issue|site-https-operation)
+            plak_panel_infra_https "$sub" ${INF_ARGS[@]+"${INF_ARGS[@]}"}
+            ;;
         cache-info|cache-enable|cache-disable|cache-flush|cache-opcache-refresh)
             plak_panel_infra_yes "$@"
             plak_panel_infra_cache "${sub#cache-}"
@@ -342,4 +351,383 @@ p = {"type": os.environ["PLAK_T"], "name": os.environ["PLAK_N"], "content": os.e
 if os.environ.get("PLAK_TT"):
     p["ttl"] = int(os.environ["PLAK_TT"])
 print(json.dumps(p))'
+}
+
+# --- HTTPS / origin certificate (CLI-62) ------------------------------------
+# GET /sites/{id}/https and /https/operations/{id} (personal or account).
+# The panel issues the ACME DNS-01 lineage, installs and renews it; this
+# CLI never sends key material and never creates challenge TXT records by
+# itself. Edge coverage is panel-reported (dns_publication.edge_covered),
+# never deduced locally.
+
+plak_panel_infra_https_render() {
+    PLAK_HTTPS_SEL="${PLAK_HTTPS_SEL:-}" PLAK_HTTPS_SITE_ID="${PLAK_HTTPS_SITE_ID:-}" \
+    PLAK_HTTPS_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" python3 -c '
+import datetime, json, os, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("(invalid HTTPS response)")
+    raise SystemExit(0)
+if isinstance(d, dict) and isinstance(d.get("data"), dict):
+    d = d["data"]
+if not isinstance(d, dict):
+    d = {}
+sel = os.environ.get("PLAK_HTTPS_SEL", "")
+suffix = (" --account " + os.environ["PLAK_HTTPS_ACCOUNT"]) if os.environ.get("PLAK_HTTPS_ACCOUNT") else ""
+def cmd(name, extra=""):
+    return "plak panel %s %s%s%s" % (name, sel, extra, suffix)
+hostname = d.get("hostname") or sel or "?"
+print("HTTPS for %s (site #%s)" % (hostname, os.environ.get("PLAK_HTTPS_SITE_ID") or sel))
+pub = d.get("dns_publication") if isinstance(d.get("dns_publication"), dict) else None
+if pub:
+    rec = pub.get("record") if isinstance(pub.get("record"), dict) else {}
+    desired = pub.get("desired") if isinstance(pub.get("desired"), dict) else {}
+    print("DNS publication: %s; edge covered (panel): %s" % (
+        pub.get("status") or "?", "yes" if pub.get("edge_covered") else "no"))
+    if rec:
+        print("  Record: %s %s -> %s%s" % (rec.get("type") or "?", rec.get("relative_name") or rec.get("name") or "?",
+              rec.get("content") or "-", " (proxied)" if rec.get("proxied") else ""))
+    if desired.get("content"):
+        print("  Desired: %s %s -> %s%s" % (desired.get("type") or "A", desired.get("name") or "@",
+              desired.get("content"), " (proxied)" if desired.get("proxied") else ""))
+    if rec and not rec.get("proxied"):
+        print("  Visitors reach the origin directly (DNS-only): zone edge TLS does not terminate this hostname; the origin certificate serves HTTPS.")
+    elif desired.get("proxied") and not pub.get("edge_covered"):
+        print("  The record is proxied but edge coverage is not confirmed by the panel for this hostname yet; visitors may not get a valid edge certificate.")
+    elif pub.get("edge_covered"):
+        print("  Edge coverage confirmed by the panel.")
+else:
+    print("DNS publication: none tracked for this site (no claimed zone covers it in the panel).")
+cert = d.get("certificate") if isinstance(d.get("certificate"), dict) else None
+if cert:
+    wild = " (wildcard)" if d.get("wildcard") else ""
+    expires = cert.get("expires_at") or "-"
+    days = None
+    if cert.get("expires_at"):
+        try:
+            exp = datetime.datetime.fromisoformat(str(cert["expires_at"]).replace("Z", "+00:00"))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=datetime.timezone.utc)
+            days = (exp - datetime.datetime.now(datetime.timezone.utc)).days
+        except Exception:
+            days = None
+    print("Origin certificate: %s%s, expires %s%s" % (
+        cert.get("status") or "?", wild, expires, (" (in %d days)" % days) if days is not None else ""))
+else:
+    print("Origin certificate: none issued yet.")
+op = d.get("operation") if isinstance(d.get("operation"), dict) else None
+if op:
+    print("Operation: %s %s (id %s)%s" % (op.get("action") or "?", op.get("status") or "?",
+          op.get("id") or "?", (" [error: %s]" % op["error_code"]) if op.get("error_code") else ""))
+needs_reconnect = bool(d.get("needs_reconnect")) or (cert or {}).get("status") == "reconnect_required" or (op or {}).get("status") == "reconnect_required"
+print("Can issue/renew with this token: %s" % ("yes" if d.get("can_issue") else "no"))
+hints = {
+    "authorization_revoked": "Reconnect the provider account (plak panel domains connect), then retry issuance.",
+    "authorization_expired": "Reconnect the provider account (plak panel domains connect), then retry issuance.",
+    "acme_issuance_failed": "ACME issuance failed; retry after checking DNS propagation in the zone.",
+    "origin_install_failed": "Installing the certificate on the server failed; retry, and check the panel if it repeats.",
+    "origin_activation_failed": "Activating the certificate failed; retry, and check the panel if it repeats.",
+    "origin_verification_failed": "The served certificate did not verify; retry after DNS/origin propagation.",
+    "capability_missing": "Reconnect the provider granting dns.write (plak panel domains connect --capability dns.read --capability dns.write), then retry.",
+}
+if needs_reconnect:
+    print("Reconnect required: the provider authorization can no longer renew this certificate.")
+    print("Next: reconnect with plak panel domains connect, then renew with: %s --renew" % cmd("site-https-issue"))
+elif op and op.get("status") in ("queued", "issuing", "installing", "verifying"):
+    print("Next: follow the same operation (no new issuance): %s --wait 600" % cmd("site-https-operation", " " + str(op.get("id") or "")))
+elif op and op.get("status") == "failed":
+    hint = hints.get(op.get("error_code") or "", "Retry issuance on the existing site operation.")
+    print("Next: %s Request a new attempt: %s" % (hint, cmd("site-https-issue")))
+elif cert and cert.get("status") == "active":
+    try:
+        exp = datetime.datetime.fromisoformat(str(cert.get("expires_at") or "").replace("Z", "+00:00"))
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=datetime.timezone.utc)
+        if (exp - datetime.datetime.now(datetime.timezone.utc)).days <= 30:
+            print("Next: this certificate expires soon; renew it: %s --renew" % cmd("site-https-issue"))
+    except Exception:
+        pass
+elif not cert:
+    if d.get("can_issue"):
+        print("Next: issue the origin certificate: %s" % cmd("site-https-issue"))
+    else:
+        print("Next: issuing needs sites:write + certificates.create (and domains.publish for placement); ask the account owner to review access.")
+'
+}
+
+plak_panel_infra_https_fetch() {
+    local site_id="$1" op_id="${2:-}"
+    local url="$PLAK_PANEL_URL_OUT/api/v1/sites/$site_id/https"
+    [ -n "$op_id" ] && url="$url/operations/$op_id"
+    plak_panel_get "$url" || return 1
+    PLAK_HTTPS_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+    data = doc.get("data", doc)
+    print(json.dumps(data if isinstance(data, dict) else {}, sort_keys=True))
+except Exception:
+    print("{}")
+')
+    PLAK_HTTPS_OP_ID=$(printf '%s' "$PLAK_HTTPS_JSON" | python3 -c 'import json, sys; print((json.load(sys.stdin).get("operation") or {}).get("id") or "")')
+}
+
+plak_panel_infra_https_op_status() {
+    local doc="${PLAK_HTTPS_JSON:-}"
+    [ -n "$doc" ] || doc="{}"
+    printf '%s' "$doc" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("")
+    raise SystemExit(0)
+op = d.get("operation") if isinstance(d.get("operation"), dict) else {}
+print(op.get("status") or "")
+'
+}
+
+# Poll the operation (GET only) until terminal. Args: site_id wait poll.
+# Returns 0 active, 1 failed/reconnect_required, 3 timeout/unknown.
+plak_panel_infra_https_poll() {
+    local site_id="$1" wait_secs="$2" poll_secs="$3"
+    local elapsed=0 status=""
+    PLAK_HTTPS_TIMED_OUT=0
+    PLAK_HTTPS_UNKNOWN=0
+    while :; do
+        status=$(plak_panel_infra_https_op_status)
+        case "$status" in
+            active) return 0 ;;
+            failed|reconnect_required) return 1 ;;
+            queued|issuing|installing|verifying|"") ;;
+            *)
+                PLAK_HTTPS_UNKNOWN=1
+                return 3
+                ;;
+        esac
+        if [ "$status" = "" ]; then
+            local cert_status
+            local https_doc="${PLAK_HTTPS_JSON:-}"
+            [ -n "$https_doc" ] || https_doc="{}"
+            cert_status=$(printf '%s' "$https_doc" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("")
+    raise SystemExit(0)
+cert = d.get("certificate") if isinstance(d.get("certificate"), dict) else {}
+print(cert.get("status") or "")
+')
+            [ "$cert_status" = "active" ] && return 0
+        fi
+        if [ "$elapsed" -ge "$wait_secs" ]; then
+            PLAK_HTTPS_TIMED_OUT=1
+            return 3
+        fi
+        sleep "$poll_secs"
+        elapsed=$((elapsed + poll_secs))
+        plak_panel_infra_https_fetch "$site_id" "${PLAK_HTTPS_OP_ID:-}" || return 1
+    done
+}
+
+plak_panel_infra_https_emit() {
+    local site_id="$1" sel="$2"
+    if [ "${INF_JSON:-0}" = "1" ]; then
+        local suffix="" resume=""
+        if plak_panel_has_account; then
+            suffix=" --account $PLAK_PANEL_ACCOUNT_ID"
+        fi
+        if [ "${PLAK_HTTPS_OP_ID:-}" ]; then
+            resume="plak panel site-https-operation $sel $PLAK_HTTPS_OP_ID --wait ${PLAK_HTTPS_LAST_WAIT:-600} --poll ${PLAK_HTTPS_LAST_POLL:-15}$suffix"
+        else
+            resume="plak panel site-https $sel --wait ${PLAK_HTTPS_LAST_WAIT:-600} --poll ${PLAK_HTTPS_LAST_POLL:-15}$suffix"
+        fi
+        PLAK_H_SITE="$site_id" PLAK_H_OBJ="${PLAK_HTTPS_JSON:-null}" \
+        PLAK_H_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" PLAK_H_TIMED="${PLAK_HTTPS_TIMED_OUT:-0}" \
+        PLAK_H_UNKNOWN="${PLAK_HTTPS_UNKNOWN:-0}" PLAK_H_RESUME="$resume" python3 -c '
+import json, os
+try:
+    obj = json.loads(os.environ.get("PLAK_H_OBJ", "null"))
+except Exception:
+    obj = None
+out = {"site_id": int(os.environ["PLAK_H_SITE"]), "https": obj}
+if os.environ.get("PLAK_H_ACCOUNT"):
+    out["account_id"] = int(os.environ["PLAK_H_ACCOUNT"])
+if os.environ.get("PLAK_H_TIMED") == "1":
+    out["timed_out"] = True
+    out["resume_command"] = os.environ.get("PLAK_H_RESUME", "")
+if os.environ.get("PLAK_H_UNKNOWN") == "1":
+    out["unknown_status"] = True
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+'
+        return 0
+    fi
+    [ -n "${PLAK_HTTPS_NOTE:-}" ] && echo "$PLAK_HTTPS_NOTE"
+    PLAK_HTTPS_SEL="$sel"
+    PLAK_HTTPS_SITE_ID="$site_id"
+    printf '%s' "${PLAK_HTTPS_JSON:-null}" | plak_panel_infra_https_render
+    if [ "${PLAK_HTTPS_TIMED_OUT:-0}" = "1" ]; then
+        local suffix=""
+        plak_panel_has_account && suffix=" --account $PLAK_PANEL_ACCOUNT_ID"
+        if [ -n "${PLAK_HTTPS_OP_ID:-}" ]; then
+            echo "Still in progress after ${PLAK_HTTPS_LAST_WAIT:-600}s. Resume with 'plak panel site-https-operation $sel $PLAK_HTTPS_OP_ID --wait ${PLAK_HTTPS_LAST_WAIT:-600} --poll ${PLAK_HTTPS_LAST_POLL:-15}$suffix'; do not start another issuance."
+        else
+            echo "Still in progress after ${PLAK_HTTPS_LAST_WAIT:-600}s. Resume with 'plak panel site-https $sel --wait ${PLAK_HTTPS_LAST_WAIT:-600} --poll ${PLAK_HTTPS_LAST_POLL:-15}$suffix'."
+        fi
+    fi
+}
+
+plak_panel_infra_https_write() {
+    local body="$1"
+    if plak_panel_write_call POST "/api/v1/sites/$INF_SITE_ID/https/operations" "$body"; then
+        return 0
+    fi
+    local code
+    code=$(plak_connect_json_get "$PLAK_HTTP_BODY" "code")
+    if [ "${PLAK_HTTP_CURL_EXIT:-0}" = "28" ]; then
+        plak_ui_error "The issuance outcome is uncertain (timeout after sending). Check 'plak panel site-https $INF_SITE_SEL' before requesting anything again; the panel will not start a duplicate while an operation is active."
+        return 1
+    fi
+    case "$code" in
+        domain.origin_zone_not_linked)
+            plak_ui_error "No claimed zone covers this hostname yet. Claim/link the zone first ('plak panel domains list/add'), then retry issuance. No TXT record was created by the CLI."
+            ;;
+        domain.origin_site_not_ready)
+            plak_ui_error "The site/server is not ready for issuance yet (missing provider linkage). Wait for provisioning to finish, then retry."
+            ;;
+        domain.origin_not_permitted)
+            plak_ui_error "This token/account cannot issue this certificate (needs sites:write + certificates.create, and domains.publish placement; wildcard needs unrestricted publish). Nothing was started."
+            ;;
+        domain.authorization_expired|domain.authorization_revoked)
+            plak_ui_error "The provider authorization is no longer valid. Reconnect with 'plak panel domains connect', then retry issuance."
+            ;;
+        domain.connection_capability_missing)
+            plak_ui_error "The connection lacks the dns.write capability needed for the ACME DNS-01 challenge. Reconnect granting it, then retry."
+            ;;
+    esac
+    return 1
+}
+
+plak_panel_infra_https() {
+    local sub="$1"; shift
+    local site_id="$INF_SITE_ID" sel="$INF_SITE_SEL"
+    local wait_secs=0 poll_secs=15 renew=0 wildcard=0 op_id=""
+    case "$sub" in
+        site-https-issue) wait_secs=600 ;;
+    esac
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --wait)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --wait."; return 1; }
+                wait_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --poll."; return 1; }
+                poll_secs="$2"; shift 2 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --renew) renew=1; shift 1 ;;
+            --wildcard) wildcard=1; shift 1 ;;
+            --yes|-y) shift 1 ;;
+            --json) INF_JSON=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ "$sub" = "site-https-operation" ] && [ -z "$op_id" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                op_id="$1"; shift 1 ;;
+        esac
+    done
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    PLAK_HTTPS_LAST_WAIT="$wait_secs"
+    PLAK_HTTPS_LAST_POLL="$poll_secs"
+    PLAK_HTTPS_TIMED_OUT=0
+    PLAK_HTTPS_UNKNOWN=0
+    PLAK_HTTPS_NOTE=""
+
+    case "$sub" in
+        site-https-operation)
+            [ -n "$op_id" ] || { plak_ui_error "Usage: plak panel site-https-operation <site> <operation-id> [--json]"; return 1; }
+            case "$op_id" in *[!A-Za-z0-9_-]*) plak_ui_error "Invalid operation id '$op_id'."; return 1 ;; esac
+            plak_panel_infra_https_fetch "$site_id" "$op_id" || return 1
+            local rc=0
+            if [ "$wait_secs" -gt 0 ]; then
+                plak_panel_infra_https_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+            fi
+            plak_panel_infra_https_emit "$site_id" "$sel"
+            return "$rc"
+            ;;
+        site-https)
+            plak_panel_infra_https_fetch "$site_id" || return 1
+            local rc=0
+            if [ "$wait_secs" -gt 0 ]; then
+                plak_panel_infra_https_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+            fi
+            plak_panel_infra_https_emit "$site_id" "$sel"
+            return "$rc"
+            ;;
+        site-https-issue)
+            # Preflight from the panel-reported state: never start a
+            # duplicate while one operation is active, never issue when
+            # renewal needs a reconnect, never write without can_issue.
+            plak_panel_infra_https_fetch "$site_id" || return 1
+            local preflight
+            preflight=$(printf '%s' "$PLAK_HTTPS_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+op = d.get("operation") if isinstance(d.get("operation"), dict) else {}
+cert = d.get("certificate") if isinstance(d.get("certificate"), dict) else {}
+if d.get("needs_reconnect") or cert.get("status") == "reconnect_required" or op.get("status") == "reconnect_required":
+    print("reconnect-required")
+elif op.get("status") in ("queued", "issuing", "installing", "verifying"):
+    print("in-progress")
+elif not d.get("can_issue"):
+    print("cannot-issue")
+else:
+    print("ok")
+')
+            case "$preflight" in
+                reconnect-required)
+                    plak_ui_error "This certificate needs a reconnect before it can be renewed/issued: the provider authorization expired or was revoked. Reconnect with 'plak panel domains connect', then retry. No operation was started."
+                    return 1
+                    ;;
+                cannot-issue)
+                    plak_ui_error "The panel reports issuing is not available for this token/account (needs sites:write + certificates.create and domains.publish placement). No operation was started."
+                    return 1
+                    ;;
+                in-progress)
+                    PLAK_HTTPS_NOTE="An operation is already in progress for this site; following it instead of starting another."
+                    ;;
+                ok)
+                    local action="issue"
+                    [ "$renew" -eq 1 ] && action="renew"
+                    local body
+                    body=$(PLAK_H_ACTION="$action" PLAK_H_WILD="$wildcard" python3 -c '
+import json, os
+doc = {"action": os.environ["PLAK_H_ACTION"]}
+if os.environ.get("PLAK_H_WILD") == "1":
+    doc["wildcard"] = True
+print(json.dumps(doc))
+')
+                    plak_panel_infra_https_write "$body" || return 1
+                    PLAK_HTTPS_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+data = doc.get("data", doc)
+print(json.dumps(data if isinstance(data, dict) else {}, sort_keys=True))
+')
+                    PLAK_HTTPS_OP_ID=$(printf '%s' "$PLAK_HTTPS_JSON" | python3 -c 'import json, sys; print((json.load(sys.stdin).get("operation") or {}).get("id") or "")')
+                    ;;
+            esac
+            local rc=0
+            if [ "$wait_secs" -gt 0 ]; then
+                plak_panel_infra_https_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+            fi
+            plak_panel_infra_https_emit "$site_id" "$sel"
+            return "$rc"
+            ;;
+    esac
 }

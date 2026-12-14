@@ -12,7 +12,7 @@
 plak_connect_help() {
     cat <<'HELP'
 Usage:
-  plak connect [--billing] [--panel URL] [--dev] [--no-open] [--wait SECS] [--poll SECS] [--json]
+  plak connect [--billing] [--domains] [--panel URL] [--dev] [--no-open] [--wait SECS] [--poll SECS] [--json]
   plak connect --manual [--panel URL] [--dev] [--token-stdin] [--json]
   plak connect status [--json]
   plak disconnect [--yes]
@@ -27,6 +27,11 @@ it in the panel with 1 click. No secrets to copy by hand.
                 pairing keeps the default user:read + ssh:authorize +
                 sandboxes:read/write scopes. If the panel does not grant
                 billing:request, connect a manual API key.
+  --domains     Request domains:manage + domains:read when pairing so this
+                device can connect Cloudflare accounts and list domains
+                ('plak panel domains ...'). The account owner must grant
+                them in the panel; DNS/TLS writes and registrar requests
+                need their own scopes and are not included here.
   --panel URL   Panel origin (default https://cloud.plak.io).
                 Use an explicit URL for staging/dev, e.g. http://127.0.0.1:8000.
   --dev         Shorthand for $PLAK_PANEL_DEV_URL (default http://127.0.0.1:8000).
@@ -61,7 +66,7 @@ plak_connect_status_cmd() {
     tmp=$(mktemp) || return 1
     if plak_connect_validate "$PLAK_SAVED_PANEL" "$PLAK_SAVED_TOKEN" "$cf_token" >"$tmp"; then
         user_json=$(cat "$tmp"); rm -f "$tmp"
-        local name email uid scopes_json billing_granted scopes_text scopes_out="null"
+        local name email uid scopes_json billing_granted domains_granted scopes_text scopes_out="null"
         name=$(plak_connect_json_get "$user_json" "data.name")
         email=$(plak_connect_json_get "$user_json" "data.email")
         uid=$(plak_connect_json_get "$user_json" "data.id")
@@ -69,12 +74,14 @@ plak_connect_status_cmd() {
         [ -n "$scopes_json" ] || scopes_json="${PLAK_SAVED_SCOPES_JSON:-}"
         [ -n "$scopes_json" ] && scopes_out="$scopes_json"
         billing_granted=$(plak_connect_billing_granted "$scopes_json")
+        domains_granted=$(plak_connect_domains_granted "$scopes_json")
         scopes_text=$(plak_connect_scopes_text "$scopes_json")
         if [ "$json" -eq 1 ]; then
-            printf '{"connected":true,"panel_url":%s,"user":{"id":%s,"name":%s,"email":%s},"scopes":%s,"billing_granted":%s}\n' \
+            printf '{"connected":true,"panel_url":%s,"user":{"id":%s,"name":%s,"email":%s},"scopes":%s,"billing_granted":%s,"domains_granted":%s}\n' \
                 "$(plak_json_string "$PLAK_SAVED_PANEL")" "${uid:-null}" \
                 "$(plak_json_string "$name")" "$(plak_json_string "$email")" \
-                "$scopes_out" "$billing_granted"
+                "$scopes_out" "$billing_granted" \
+                "$(case "$domains_granted" in true|false) printf '%s' "$domains_granted" ;; partial) printf '"partial"' ;; *) printf 'null' ;; esac)"
         else
             echo "Connected to $PLAK_SAVED_PANEL as ${name:-?} <${email:-?}>"
             [ -n "$scopes_text" ] && echo "Scopes: $scopes_text"
@@ -82,6 +89,12 @@ plak_connect_status_cmd() {
                 true) echo "Purchases: available (billing:request)." ;;
                 false) echo "Purchases: not available (missing billing:request)." ;;
                 *) echo "Purchases: unknown (panel did not report scopes)." ;;
+            esac
+            case "$domains_granted" in
+                true) echo "Domains: available (domains:manage + domains:read)." ;;
+                partial) echo "Domains: partial (needs domains:manage + domains:read in Perfil > API Keys)." ;;
+                false) echo "Domains: not available (missing domains:manage/domains:read)." ;;
+                *) echo "Domains: unknown (panel did not report scopes)." ;;
             esac
         fi
         return 0
@@ -183,9 +196,10 @@ plak_connect_manual() {
         return 1
     fi
     user_json=$(cat "$tmp"); rm -f "$tmp"
-    local scopes_json billing_granted scopes_out="null"
+    local scopes_json billing_granted domains_granted scopes_out="null"
     scopes_json=$(plak_connect_capabilities_json "$user_json")
     billing_granted=$(plak_connect_billing_granted "$scopes_json")
+    domains_granted=$(plak_connect_domains_granted "$scopes_json")
     [ -n "$scopes_json" ] && scopes_out="$scopes_json"
     if ! plak_connect_save "$panel" "$token" "$user_json"; then
         plak_ui_error "Validated, but the credential could not be stored."
@@ -196,9 +210,10 @@ plak_connect_manual() {
     name=$(plak_connect_json_get "$user_json" "data.name")
     email=$(plak_connect_json_get "$user_json" "data.email")
     if [ "$json" -eq 1 ]; then
-        printf '{"connected":true,"panel_url":%s,"user":{"name":%s,"email":%s},"scopes":%s,"billing_granted":%s}\n' \
+        printf '{"connected":true,"panel_url":%s,"user":{"name":%s,"email":%s},"scopes":%s,"billing_granted":%s,"domains_granted":%s}\n' \
             "$(plak_json_string "$panel")" "$(plak_json_string "$name")" "$(plak_json_string "$email")" \
-            "$scopes_out" "$billing_granted"
+            "$scopes_out" "$billing_granted" \
+            "$(case "$domains_granted" in true|false) printf '%s' "$domains_granted" ;; partial) printf '"partial"' ;; *) printf 'null' ;; esac)"
     else
         plak_ui_success "Connected to $panel as ${name:-?} <${email:-?}>"
         if [ "$billing_granted" = "false" ]; then
@@ -208,7 +223,7 @@ plak_connect_manual() {
 }
 
 plak_connect_device() {
-    local panel="" no_open=0 wait_secs="$PLAK_CONNECT_DEFAULT_WAIT" poll_secs="$PLAK_CONNECT_DEFAULT_POLL" json=0 billing=0
+    local panel="" no_open=0 wait_secs="$PLAK_CONNECT_DEFAULT_WAIT" poll_secs="$PLAK_CONNECT_DEFAULT_POLL" json=0 billing=0 domains=0
     local cf_token="${PLAK_CF_ACCESS_TOKEN:-}"
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -218,6 +233,7 @@ plak_connect_device() {
             --wait) wait_secs="$2"; shift 2 ;;
             --poll) poll_secs="$2"; shift 2 ;;
             --billing) billing=1; shift 1 ;;
+            --domains) domains=1; shift 1 ;;
             --json) json=1; shift 1 ;;
             --cf-access-token) cf_token="$2"; shift 2 ;;
             --token|--key) plak_ui_error "Refusing --token: use the device flow or --manual --token-stdin."; return 1 ;;
@@ -235,11 +251,16 @@ plak_connect_device() {
     fi
     local device_name="${HOSTNAME:-$(hostname 2>/dev/null || echo cli)}"
     local body pending approve_url code expires
-    body=$(PLAK_DEVICE="$device_name" PLAK_BILLING="$billing" python3 -c '
+    body=$(PLAK_DEVICE="$device_name" PLAK_BILLING="$billing" PLAK_DOMAINS="$domains" python3 -c '
 import json, os
 doc = {"device_name": os.environ["PLAK_DEVICE"][:100]}
+abilities = []
 if os.environ.get("PLAK_BILLING") == "1":
-    doc["abilities"] = ["billing:request"]
+    abilities.append("billing:request")
+if os.environ.get("PLAK_DOMAINS") == "1":
+    abilities.extend(["domains:manage", "domains:read"])
+if abilities:
+    doc["abilities"] = abilities
 print(json.dumps(doc))
 ')
     if ! plak_connect_http POST "$panel/api/v1/cli/pair" "$body" "" "$cf_token"; then
@@ -338,13 +359,15 @@ print(json.dumps(doc))
         plak_ui_error "Could not persist the connection."
         return 1
     fi
-    local name scopes_json="${PLAK_SAVED_SCOPES_JSON:-}" billing_granted scopes_out="null"
+    local name scopes_json="${PLAK_SAVED_SCOPES_JSON:-}" billing_granted domains_granted scopes_out="null"
     [ -n "$scopes_json" ] && scopes_out="$scopes_json"
     billing_granted=$(plak_connect_billing_granted "$scopes_json")
+    domains_granted=$(plak_connect_domains_granted "$scopes_json")
     name=$(plak_connect_json_get "$PLAK_SAVED_USER_JSON" "name")
     if [ "$json" -eq 1 ]; then
-        printf '{"connected":true,"panel_url":%s,"scopes":%s,"billing_granted":%s}\n' \
-            "$(plak_json_string "$panel")" "$scopes_out" "$billing_granted"
+        printf '{"connected":true,"panel_url":%s,"scopes":%s,"billing_granted":%s,"domains_granted":%s}\n' \
+            "$(plak_json_string "$panel")" "$scopes_out" "$billing_granted" \
+            "$(case "$domains_granted" in true|false) printf '%s' "$domains_granted" ;; partial) printf '"partial"' ;; *) printf 'null' ;; esac)"
     else
         plak_ui_success "Connected to $panel${name:+ as $name}."
         if [ "$billing" -eq 1 ]; then
@@ -361,6 +384,26 @@ FALLBACK
                     ;;
                 *)
                     echo "The panel did not report scopes. If 'plak panel buy-server' returns 403, connect a manual API key with billing:request."
+                    ;;
+            esac
+        fi
+        if [ "$domains" -eq 1 ]; then
+            case "$domains_granted" in
+                true)
+                    echo "domains:manage + domains:read granted: this connection can use 'plak panel domains ...'; provider authorization still happens in the browser."
+                    ;;
+                partial)
+                    echo "This connection has only part of the domains scopes (needs domains:manage + domains:read)."
+                    ;;
+                false)
+                    echo "This connection cannot manage domains: the panel did not grant domains:manage/domains:read."
+                    cat <<'FALLBACK'
+Create an API key with domains:manage and domains:read in Perfil > API Keys and run:
+  printf '%s\n' "$PLAK_API_KEY" | plak connect --manual --token-stdin
+FALLBACK
+                    ;;
+                *)
+                    echo "The panel did not report scopes. If 'plak panel domains' returns 403, connect a manual API key with domains:manage + domains:read."
                     ;;
             esac
         fi

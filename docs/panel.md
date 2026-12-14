@@ -19,6 +19,14 @@ plak panel sites [--account ID] [--page N] [--per-page N] [--all] [--json]
 plak panel site <id|domain> [--account ID] [--json]
 plak panel servers [--account ID] [--page N] [--per-page N] [--all] [--json]
 plak panel server <id|name> [--account ID] [--json]
+plak panel domains connect|connections|authorization|zones|list|show|add [...] [--account ID] [--json]
+plak panel domains dns list|add|update|del <domain> [...] [--account ID] [--json]
+plak panel domains tls <domain> [--json]
+plak panel domains tls-update <domain> [--mode M] [--min-tls V] [--tls13 on|off] [--yes] [--json]
+plak panel site-https|site-https-issue|site-https-operation <site> [...] [--account ID] [--json]
+plak panel domains registrar search|check|quote --connection ID [...] [--json]
+plak panel domains requests|request|request-create|request-withdraw [...] [--account ID] [--json]
+plak panel dns-publication|dns-publication-retry|dns-publication-confirm|dns-publication-remove-previous <site> [--account ID] [--json]
 ```
 
 - Pagination follows the panel (`page`, `per_page` 1–100, `--all` walks
@@ -74,6 +82,338 @@ Shared delete commands perform the impact review first and send its
 short-lived `confirmation` token; `--yes` only skips the local prompt, never
 the review. Revoking the grant between review and confirmation yields `403`
 or `409` and nothing is retried elsewhere.
+
+## Domains — provider connections, zones and inventory (CLI-60)
+
+`plak panel domains ...` connects an external provider account
+(Cloudflare) to a Plak account through the browser, lists the connected
+accounts and their zones, and claims domains into the account. The panel
+owns every provider token: the CLI never asks for a provider API key or
+OAuth token, it only starts the authorization, prints its human URL and
+expiry, polls its state and consumes the inventory.
+
+```bash
+plak panel domains connect [--capability CAP]... [--no-open] [--wait SECS] [--poll SECS] [--json]
+plak panel domains connections [--json]
+plak panel domains authorization <id> [--wait SECS] [--poll SECS] [--json]
+plak panel domains zones --connection ID [--json]
+plak panel domains list [--connection ID] [--page N] [--per-page N] [--all] [--json]
+plak panel domains show <id|domain> [--json]
+plak panel domains add --connection ID (--zone ZONE_ID | --name DOMAIN) [--json]
+plak panel domains dns list <domain> [--type T] [--name N] [--content C] [--page N] [--per-page N] [--all] [--json]
+plak panel domains dns add <domain> --type T [fields] [--json]
+plak panel domains dns update <domain> <record-id> [fields] [--expected-json JSON|--expected-file FILE] [--json]
+plak panel domains dns del <domain> <record-id> [--yes] [--expected-json JSON|--expected-file FILE] [--json]
+plak connect --domains   # pair requesting domains:manage + domains:read
+```
+
+- Domain routes only exist under `/api/v1/accounts/{id}`. With
+  `--account ID` that account is used verbatim; without it, the personal
+  organization (the `personal:true` entry of `plak panel accounts`) is
+  resolved. A token without `user:read` cannot auto-resolve and must
+  pass `--account ID` explicitly. Nothing ever falls back to another
+  account: `403`/`404` stops the command in the selected account.
+- `connect`/`connections`/`authorization`/`zones`/`add` are owner-only
+  and need the `domains:manage` token scope. `list`/`show` need
+  `domains:read` plus the `domains.view` grant: the owner sees every
+  claimed domain, a member sees only delegated domains (connection name
+  hidden, id shown) and needs no sites at all.
+- `--connection ID` is always the numeric domain-connection id from
+  `domains connections`. Provider aliases are never matched by name:
+  two similar aliases cannot be confused because a non-numeric
+  `--connection` is refused before any request.
+- `connect` accepts repeatable `--capability` values (`dns.read`,
+  `dns.write`, `tls.read`, `tls.write`, `registrar.read`,
+  `registrar.write`); without them the panel default applies
+  (`dns.read`, `dns.write`, `tls.read`, `tls.write`). It prints the
+  authorization URL, opens it unless `--no-open`, shows the expiry
+  (10 minutes) and polls (`--wait`, default 600s; `--poll` default 10).
+  A timeout exits `3` with a `resume_command`
+  (`plak panel domains authorization <id> --account <id>`); `failed` /
+  `expired` are reported as such, never as success. Unknown statuses are
+  ambiguous (exit `3`), never success.
+- `zones` shows each provider zone with its zone id, status and claim
+  state (`domain #<id>` in this account, "claimed elsewhere", or `-`).
+- `list` is the delegated inventory: paginated like sites/servers
+  (`page`/`per_page`, `--all` walks every page), optionally
+  filtered by `--connection`. Statuses include `pending_delegation`.
+  `show` accepts a numeric id or one exact domain name; an ambiguous
+  name (the same zone name claimed via two connections) lists the
+  candidate ids and asks for the numeric id.
+- `add` claims explicitly: by `--zone ZONE_ID` from `zones`, or by exact
+  `--name DOMAIN` inside the selected connection. A zone managed by
+  another account answers `409 domain.already_managed` and nothing is
+  retried elsewhere.
+### Zone DNS records (CLI-61)
+
+`plak panel domains dns ...` manages the records of one claimed zone
+through the panel. `<domain>` is the numeric domain id or the exact
+domain name in the selected account; records are addressed by their
+provider record id from `dns list`.
+
+```bash
+plak panel domains dns list alpha.example --all
+plak panel domains dns list 301 --type MX
+plak panel domains dns add alpha.example --type A --name tienda --content 203.0.113.24 --ttl 300
+plak panel domains dns add alpha.example --type MX --name @ --content mail.alpha.example --priority 20
+plak panel domains dns add alpha.example --type SRV --name _sip._tcp --weight 5 --port 5060 --target sip.alpha.example
+plak panel domains dns add alpha.example --type CAA --name @ --data '{"flags":0,"tag":"issue","value":"letsencrypt.org"}'
+plak panel domains dns update alpha.example rec-a --content 203.0.113.25 --expected-file record.json
+plak panel domains dns del alpha.example rec-a --yes
+```
+
+- Supported types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `SRV`, `CAA`.
+  `--name` is relative to the zone (`@` = zone apex, default), `--ttl`
+  is `1` (automatic) or `60..86400`, `--proxy` only applies to
+  A/AAAA/CNAME and forces automatic TTL, `--priority` is MX/SRV, and
+  SRV also accepts structured `--weight/--port/--target` (or `--data`
+  JSON for SRV/CAA). `update` sends only the fields given. Client-side
+  validation (type, TTL, numeric fields, proxy rules) runs before any
+  request; field errors from the panel (`422`) are printed per field.
+- Reading needs `domains:read` + `dns.view`. Writes need the
+  `domains:dns-write` token scope plus the matching
+  `dns.create`/`dns.update`/`dns.delete` grant and the `dns.write`
+  provider capability on the connection. A member without the grant
+  manages nothing (the panel answers 404/403 in that account; the CLI
+  never falls back to another account).
+- `list` is paginated by the panel (`meta.page/per_page/total_count/
+  total_pages` in `--json`; `--all` walks every page). Records the
+  provider manages, or of unsupported types (e.g. DS/NS), are shown
+  read-only with their reason and are refused by `update`/`del`
+  *before* any write is attempted. Deletes confirm (or `--yes`).
+- Concurrent edits: pass `--expected-json` or `--expected-file` with a
+  record snapshot from `dns list --json`. If the record changed since
+  you read it, the panel rejects the write with `409`
+  `domain.dns_record_conflict` and the CLI shows the current record;
+  re-read and retry with a fresh snapshot. The CLI never auto-retries
+  a conflicted write.
+- Uncertain writes: a timeout after sending, or `502
+  domain.dns_write_uncertain`/`domain.provider_unavailable`, or a
+  provider `429` are reported as unconfirmed. Re-read the zone with
+  `dns list` before retrying — the record may already exist. The panel
+  itself re-reads after provider failures and only answers uncertain
+  when it cannot find/verify the write; it never presents an
+  unconfirmed write as saved, and neither does the CLI.
+- These are the *zone* records a domain owner controls. They are a
+  different surface from the legacy site-infra `plak panel dns-list|
+  dns-add|dns-update|dns-del <site>` commands (CLI-43), which keep
+  working unchanged on personal/shared sites.
+
+### Site DNS publication (CLI-61)
+
+When a site is created, renamed, or deleted, the panel tracks and
+writes the DNS record for the site hostname itself (only when a claimed
+zone in the same account covers it). `create-site`, `rename-site`, and
+`delete-site` surface that state as `dns_publication` (human output and
+`--json`) with the next action to resume it. The CLI never repeats a
+`create-site` POST to drive DNS and never writes zone records for a
+site by itself; retries reassociate the existing site operation.
+
+```bash
+plak panel dns-publication <site> [--account ID] [--wait SECS] [--poll SECS] [--json]
+plak panel dns-publication-retry <site> [--account ID] [--wait SECS] [--poll SECS] [--json]
+plak panel dns-publication-confirm <site> [--account ID] [--yes] [--json]
+plak panel dns-publication-remove-previous <site> [--account ID] [--yes] [--json]
+plak panel rename-site <site> --domain NEW [--account ID] [--wait SECS] [--poll SECS] [--json]
+```
+
+- Statuses: `published`, `pending`/`publishing` (follow with
+  `dns-publication --wait`; a timeout exits `3` with a
+  `resume_command` and never re-creates the site),
+  `pending_provider` (provider confirmation pending; retry reassociates
+  the existing operation), `conflict` (the destination name is occupied
+  by another record — compare current vs desired, then confirm the
+  replacement explicitly with `--yes`; the CLI sends the current record
+  as the expected snapshot so a record changed in between conflicts
+  instead of being silently replaced), and `manual` (needs a human fix
+  first: no linked zone, expired authorization, missing `dns.write`
+  capability, no edge coverage, or missing `domains.publish` grant;
+  `retryable` ones name the retry command).
+- Scopes: publication writes need the `sites:write` token scope;
+  publishing/replacing also needs the `domains.publish` grant and a
+  `dns.write`-capable connection, all enforced by the panel.
+- `rename-site` is shared-account only (`--account ID` required):
+  personal site rename has no panel API route, and the CLI refuses
+  before sending anything. A rename publishes the new hostname and
+  keeps the previous record; remove it afterwards with
+  `dns-publication-remove-previous --yes` when the panel offers it.
+- `delete-site` shows the publication state from the deletion review
+  (shared accounts) and includes `dns_publication` in `--json`. The
+  panel removes the Plak-created record for the deleted site when it is
+  unchanged; reused/pre-existing records are kept.
+
+### Zone TLS settings (CLI-62)
+
+`plak panel domains tls` shows the zone's visitor (edge) and origin
+TLS settings exactly as the panel reports them, including what the
+plan actually offers; `tls-update` changes them. Coverage is never
+deduced locally: each hostname in the zone carries the panel's
+diagnosis.
+
+```bash
+plak panel domains tls alpha.example
+plak panel domains tls 301 --json
+plak panel domains tls-update alpha.example --mode strict --yes
+plak panel domains tls-update alpha.example --min-tls 1.2 --tls13 on --yes
+```
+
+- Visitor settings: minimum TLS version (`1.0`–`1.3`) and TLS 1.3
+  on/off. Origin mode: `off`, `flexible`, `full`, or `strict`.
+  The show output lists, per hostname in the zone, whether HTTPS is
+  `covered` by the edge certificate, served `dns_only` by the origin
+  certificate, `not_covered` (proxied but no edge coverage),
+  `pending` (edge certificate still validating), or has `no_record`,
+  plus the universal-SSL status and the affected-sites scope. Zone
+  changes affect every hostname in the zone, including ones outside
+  Plak (`other_hosts_possible`).
+- Reading needs `domains:read` + `tls.view`. Writes need the
+  `domains:tls-write` token scope, a separate grant per area
+  (`tls.edge` for visitor settings, `tls.origin` for the origin mode),
+  and the `tls.write` provider capability. `tls-update` preflights
+  from the panel-reported `can_edit` flags and plan capabilities:
+  not-editable areas and plan-unavailable values (e.g. minimum TLS 1.3
+  or TLS 1.3 on a plan without it) are refused before any write, with
+  the supported values listed. The change summary (current → desired,
+  affected sites) is confirmed before patching (`--yes` in
+  non-interactive runs); already-matching values write nothing.
+  Only changed fields are sent. If the panel cannot confirm the write
+  (`domain.tls_write_uncertain`, timeout after sending), the CLI shows
+  the current settings from the error/response and asks you to re-read
+  with `domains tls` before retrying. Expired provider authorization
+  and missing `tls.write` capability are reported with the reconnect
+  command to fix them.
+
+### Site HTTPS / origin certificates (CLI-62)
+
+`plak panel site-https` diagnoses both legs of HTTPS for a site from
+the panel's own state: the DNS publication (record, proxying, and the
+panel-reported edge coverage) and the installed origin certificate
+(status, expiry, wildcard), plus the latest issuance operation. It
+never sends key material (the panel never returns any) and never
+creates the ACME DNS-01 challenge TXT record itself — the panel owns
+issuance, installation, activation, verification, and renewal.
+
+```bash
+plak panel site-https tienda.example
+plak panel site-https tienda.example --wait 300 --poll 15
+plak panel site-https-issue tienda.example [--renew] [--wildcard] [--wait SECS] [--poll SECS]
+plak panel site-https-operation tienda.example <operation-id> --wait 600
+```
+
+- Scopes: reads need `user:read` (personal) or the account
+  `certificates.view` grant; starting an operation needs `sites:write`
+  plus `certificates.create` (and `domains.publish` placement;
+  wildcards need unrestricted publish). The panel enforces all of it;
+  the CLI preflights from the panel-reported `can_issue` and
+  `needs_reconnect` flags and starts nothing when they refuse.
+- `site-https-issue` starts (or renews) through
+  `POST …/sites/{id}/https/operations` and follows the single
+  operation it returns (queue → issuing → installing → verifying →
+  active), by `GET` polling only. If an operation is already running,
+  it follows that one instead of starting a duplicate. A poll timeout
+  exits `3` with a `resume_command`
+  (`site-https-operation <site> <id> --wait …`); a failed operation
+  exits `1`. Re-running `site-https-issue` never duplicates an active
+  operation. `--json` emits one stable object (`site_id`, `https`
+  with the panel presenter payload verbatim, `account_id` when
+  scoped, plus `timed_out`/`unknown_status` and `resume_command`
+  when applicable) with no secrets.
+- Interpretation shown by the diagnosis: DNS-only hostnames are
+  served by the origin certificate (zone edge settings do not apply);
+  proxied hostnames need edge coverage, which only the panel reports.
+- Renewal and reconnect: origin certificates renew automatically
+  before expiry (the panel queues `renew` operations). If issuance or
+  renewal hits `reconnect_required` (expired/revoked provider
+  authorization), the diagnosis says so explicitly: reconnect with
+  `plak panel domains connect` — granting `dns.write` so the DNS-01
+  challenge can be placed — then re-run `site-https-issue --renew`.
+  Failed operations name their `error_code` (ACME issuance, install,
+  activation, verification, authorization) with the matching next
+  step. Legacy `cert-list|cert-add|cert-del` (CLI-43, Ploi-managed
+  certificates) are a different surface and keep working unchanged.
+
+### Registrar: search, quote and domain requests (CLI-63)
+
+```bash
+plak panel domains registrar search --connection 501 --q estudio
+plak panel domains registrar check --connection 501 --name taken.dev --name nuevo.com
+plak panel domains registrar quote --connection 501 --domain nuevo.com --period 2
+plak panel domains request-create --connection 501 --domain nuevo.com --period 2 [--auto-renew] [--wait SECS]
+plak panel domains requests [--status pending_approval] [--connection 501]
+plak panel domains request <uuid> [--wait SECS] [--poll SECS]
+plak panel domains request-withdraw <uuid> --yes
+```
+
+- Search/check/quote are read-only and never register anything. They
+  always name the payer connection explicitly (`--connection` is
+  required and never guessed, even with one eligible connection),
+  because pricing and currency are per connection. Quote answers
+  carry first-year, renewal, and total cents plus the currency and
+  an `expires_at`; taken names, premium domains, and unsupported
+  extensions are refused with the panel's stable codes. Creating a
+  request re-checks availability and pricing authoritatively; the CLI
+  never sends a price.
+
+- `request-create` never charges. It stores one idempotent request
+  (`pending_approval`) in `${PLAK_HOME:-$HOME/.plak}/panel-domain-requests.json`
+  (directory `700`, file `600`, no secrets) keyed before the POST by
+  panel, user, account, connection, domain, period, and auto-renew.
+  Re-running the same command resumes that request — same
+  idempotency key, no second POST while it is non-terminal; after a
+  terminal state it refuses and asks for `--new`. After a lost response
+  (timeout/transport failure) it reports the outcome as uncertain and
+  re-running the same command returns the same request (the panel
+  replays by key, or conflicts if the same key was reused with
+  different terms). A second active request for the same
+  name+connection is refused by the panel; the same name on another
+  connection is a different request. Server purchases
+  (`buy-server`, separate records under billing) are a different
+  surface and are never mixed with domain requests.
+
+- Statuses are reported distinctly: `pending_approval` (awaiting the
+  owner's browser review; no charge), `approved` (owner approved,
+  with the approved prices — a change versus the quoted total is
+  flagged as `price_changed`), `registering`, `registered` (terminal),
+  `rejected` and `withdrawn` (terminal; the name is free again),
+  `failed` (terminal, with the owner's `last_error_code`), and
+  `manual_review` (ambiguous: stop and check the panel; polling exits
+  `3` with a resume command). `--wait` polls only with GETs and also
+  exits `3` on timeout with a `resume_command` that stays in the same
+  account. Unknown statuses are never treated as success.
+
+- `--json` for create/show/withdraw is one stable object:
+  `request_id`, `status`, `domain_name`, `connection_id`,
+  `connection_name`, `period_years`, `auto_renew`, `currency`,
+  `quoted` (and `approved` when the panel reports it),
+  `price_changed` when applicable, `account_id`, `resumed` on
+  replay/resume, and `timed_out`/`manual_review`/`unknown_status`
+  plus `resume_command` when polling stops early. `detail_url` is
+  emitted only for the full owner presenter (the internal panel
+  review page to open in an authenticated browser); a member receipt
+  has `detail_url: null` and no owner-only fields
+  (`external_account_id`, approver data, provider registration ids are
+  never printed by the CLI). There is no approval from the CLI:
+  `request-withdraw --yes` only withdraws a pending request, and no
+  command ever sends the Bearer token to the web review URL, asks for
+  provider keys, or executes a charge.
+
+- Scopes: search/check/quote need `domains:read`, the
+  `domainRequests.create` grant, and the `registrar.read` capability
+  on the selected connection (a live authorization; missing
+  capability/expired authorization are reported with the reconnect
+  command). Creating needs `domains:requests`; listing/showing needs
+  `domains:read` — members see only their own requests (receipt
+  shape). Withdrawal needs `domains:requests` plus
+  `domainRequests.withdrawOwn` for members. Revoked grants answer
+  `403`/`404` in the selected account; nothing is retried against
+  another account or connection.
+
+- `--json` for `connect`/`authorization` is one stable object
+  (`authorization_id`, `status`, `authorize_url`, `expires_at`,
+  `connection_count`, `connection_ids`, `account_id` when scoped, plus
+  `timed_out`/`interrupted`/`unknown_status` and `resume_command` when
+  applicable). `list`/`connections`/`zones`/`show`/`add` pass the panel
+  envelope through. No output ever includes a provider token.
 
 ### Linking shared sites
 

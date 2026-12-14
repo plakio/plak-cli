@@ -8,6 +8,7 @@ personal. Sin copiar secretos a mano.
 plak connect --panel https://cloud.plak.io   # producción (defecto)
 plak connect --dev                             # $PLAK_PANEL_DEV_URL (defecto http://127.0.0.1:8000)
 plak connect --billing                         # pide billing:request al aprobar el dispositivo
+plak connect --domains                         # pide domains:manage + domains:read (plak panel domains)
 plak connect --manual --token-stdin            # fallback headless/WSL/auto
 plak connect status [--json]
 plak disconnect [--yes]
@@ -50,8 +51,17 @@ necesitan `billing:request` (el panel valida el par oferta/región en el
 `POST`). Una clave con ambos scopes cubre el flujo completo: explorar el
 catálogo y solicitar/consultar la compra.
 
+`plak connect --domains` solicita además `domains:manage` + `domains:read`
+para conectar cuentas de proveedor y listar dominios con
+`plak panel domains ...` (CLI-60); el panel decide si los concede al
+aprobar el dispositivo y, si no, el fallback es una API key manual con
+esos scopes. No incluye las escrituras de DNS/TLS ni las solicitudes de
+registrar, que tienen scopes propios (`domains:dns-write`,
+`domains:tls-write`, `domains:requests`).
+
 `plak connect status` muestra los scopes reales de la conexión y si puede
-solicitar compras (`billing_granted` en `--json`). `billing:request` solo
+solicitar compras (`billing_granted` en `--json`) o trabajar dominios
+(`domains_granted`: `true`, `false`, `"partial"` o `null`). `billing:request` solo
 permite solicitar una compra y consultar su estado; no puede aprobar ni pagar.
 El titular abre el `approval_url` interno en un navegador autenticado. La CLI
 nunca recibe ni imprime la URL de checkout de Polar, el customer portal ni el

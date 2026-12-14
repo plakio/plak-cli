@@ -179,6 +179,35 @@ print("true" if "billing:request" in scopes else "false")
 '
 }
 
+# Estado de los scopes de dominios: true si están domains:manage y
+# domains:read, partial si falta alguno, false si no hay ninguno, null si el
+# panel no reportó scopes.
+plak_connect_domains_granted() {
+    PLAK_SCOPES="${1:-}" python3 -c '
+import json, os
+raw = os.environ.get("PLAK_SCOPES", "")
+if not raw:
+    print("null")
+    raise SystemExit(0)
+try:
+    scopes = json.loads(raw)
+except Exception:
+    print("null")
+    raise SystemExit(0)
+if not isinstance(scopes, list):
+    print("null")
+    raise SystemExit(0)
+manage = "domains:manage" in scopes
+read = "domains:read" in scopes
+if manage and read:
+    print("true")
+elif manage or read:
+    print("partial")
+else:
+    print("false")
+'
+}
+
 # Texto seguro para mostrar scopes en humano; nunca incluye el token.
 plak_connect_scopes_text() {
     PLAK_SCOPES="${1:-}" python3 -c '

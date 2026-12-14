@@ -13,6 +13,9 @@ Usage:
   plak panel site <id|domain> [--account ID] [--json] [--panel URL] [--dev]
   plak panel servers [--account ID] [--page N] [--per-page N] [--all] [--json] [--panel URL] [--dev]
   plak panel server <id|name> [--account ID] [--json] [--panel URL] [--dev]
+  plak panel domains connect|connections|authorization|zones|list|show|add [...] [--account ID] [--json]
+    Provider connections, zones and claimed domains (CLI-60). Details:
+    plak panel domains help
   plak panel providers [--account ID] [--json]
   plak panel offers [--account ID] [--provider NAME] [--family KEY] [--region ID|NAME] [--json]
   plak panel buy-server --offer ID --region ID --name N [--account ID] [--os OS] [--database DB] [--php V] [--wait SECS] [--poll SECS] [--json] [--new]
@@ -23,6 +26,11 @@ Usage:
   plak panel restart-server <id|name> [--account ID] [--yes] [--json]
   plak panel create-site --domain D --server <id|name> [--account ID] [--json]
   plak panel delete-site <id|domain> [--account ID] [--yes] [--json]
+  plak panel rename-site <site> --domain NEW [--account ID] [--json]
+  plak panel dns-publication|dns-publication-retry|dns-publication-confirm|dns-publication-remove-previous <site> [--account ID] [--json]
+  plak panel site-https|site-https-issue|site-https-operation <site> [...] [--account ID] [--json]
+    Origin-certificate diagnosis and issuance (CLI-62); zone TLS settings
+    live under 'plak panel domains tls'.
   WordPress reads/writes (sites:write for mutations):
   plak panel wp-overview|wp-themes|wp-plugins <site> [--account ID] [--refresh] [--json]
   plak panel wp-theme-activate|wp-theme-update|wp-theme-install|wp-theme-delete <site> <slug...> [--account ID] [--json]
@@ -60,6 +68,14 @@ blind retry. idempotency records are separate for each --account.
 buy-server accepts --os, --database and --php (defaults: ubuntu-24-04-lts,
 mysql, 8.4); the runtime configuration is part of the local fingerprint.
 Legacy create-server may answer purchase_required and points to the new flow.
+
+Panel domains (CLI-60): 'plak panel domains ...' connects provider
+accounts in the browser (owner + domains:manage), lists connections and
+zones, and claims domains into the selected account (domains:read to
+list/show, with delegated visibility for members). Domain routes only
+exist under /api/v1/accounts/{id}: without --account the personal
+organization from 'plak panel accounts' is resolved; connections are
+selected by numeric id, never by a similar alias name.
 
   --account ID              Use /api/v1/accounts/{id} for commands that have
                             a shared equivalent. Personal remains the default.
@@ -163,6 +179,25 @@ plak_panel_get() {
                         else
                             plak_ui_error "Token lacks the billing:request scope. Grant it in the panel (Perfil > API Keys, tick billing:request). It can request a purchase and check its status; it cannot approve or pay."
                         fi
+                        ;;
+                    */domain-connections*|*/domains*)
+                        case "$url" in
+                            */registrar/*)
+                                plak_ui_error "Registrar reads need the domains:read token scope, the domainRequests.create grant, and the registrar.read capability on that connection in $(plak_panel_account_text). The CLI did not retry another account or connection."
+                                ;;
+                            */tls)
+                                plak_ui_error "Reading zone TLS settings needs the domains:read token scope plus the tls.view grant in $(plak_panel_account_text). The CLI did not retry another account; ask the owner to review your access."
+                                ;;
+                            */dns/records*)
+                                plak_ui_error "Reading DNS records needs the domains:read token scope plus the dns.view grant in $(plak_panel_account_text). The CLI did not retry another account; ask the owner to review your access."
+                                ;;
+                            */domain-connections*)
+                                plak_ui_error "Provider connections need the account owner and the domains:manage token scope in $(plak_panel_account_text). The CLI did not retry another account; pair with 'plak connect --domains' or grant it in Perfil > API Keys."
+                                ;;
+                            *)
+                                plak_ui_error "Reading domains needs the domains:read token scope plus the domains.view grant in $(plak_panel_account_text). The CLI did not retry another account; ask the owner to review your access."
+                                ;;
+                        esac
                         ;;
                     *"/accounts/"*)
                         plak_ui_error "Access to this account or operation was not granted. The CLI did not retry the personal workspace; ask the organization owner to review your access."
@@ -407,7 +442,7 @@ plak_panel() {
     local action="${1:-help}"
     [ "$#" -gt 0 ] && shift
     case "$action" in
-        providers|offers|buy-server|purchase-request|purchase|purchases|purchase-requests|create-server|delete-server|restart-server|create-site|delete-site)
+        providers|offers|buy-server|purchase-request|purchase|purchases|purchase-requests|create-server|delete-server|restart-server|create-site|delete-site|rename-site|dns-publication|dns-publication-retry|dns-publication-confirm|dns-publication-remove-previous)
             case "${1:-}" in
                 help|--help|-h) plak_panel_write_help; return 0 ;;
             esac
@@ -438,6 +473,9 @@ plak_panel() {
             local sel="$1"; shift
             plak_panel_require_connection "$@" || return 1
             plak_panel_show servers "$sel" "$@"
+            ;;
+        domains)
+            plak_panel_domains "$@"
             ;;
         link)
             plak_panel_require_connection "$@" || return 1
@@ -489,6 +527,14 @@ plak_panel() {
             plak_panel_require_connection "$@" || return 1
             plak_panel_delete_site "$@"
             ;;
+        rename-site)
+            plak_panel_require_connection "$@" || return 1
+            plak_panel_rename_site "$@"
+            ;;
+        dns-publication|dns-publication-retry|dns-publication-confirm|dns-publication-remove-previous)
+            plak_panel_require_connection "$@" || return 1
+            plak_panel_dns_publication_cmd "$action" "$@"
+            ;;
         wp-overview|wp-themes|wp-plugins|wp-complete-install|wp-mark-installed|wp-install-wpcli|wp-xmlrpc|wp-theme-activate|wp-theme-update|wp-theme-install|wp-theme-delete|wp-plugin-activate|wp-plugin-deactivate|wp-plugin-update|wp-plugin-install|wp-plugin-delete|wp-search-replace|wp-cli|wp-set-php|wp-set-robots)
             plak_panel_require_connection "$@" || return 1
             plak_panel_wp "$action" "$@"
@@ -497,7 +543,7 @@ plak_panel() {
             plak_panel_require_connection "$@" || return 1
             plak_panel_server "$action" "$@"
             ;;
-        db-list|db-add|db-del|cron-list|cron-add|cron-del|cert-list|cert-add|cert-del|redirect-list|redirect-add|redirect-del|alias-list|alias-add|alias-del|dns-list|dns-add|dns-update|dns-del|authuser-list|authuser-add|authuser-del|cache-info|cache-enable|cache-disable|cache-flush|cache-opcache-refresh|app-info|app-install|app-uninstall)
+        db-list|db-add|db-del|cron-list|cron-add|cron-del|cert-list|cert-add|cert-del|redirect-list|redirect-add|redirect-del|alias-list|alias-add|alias-del|dns-list|dns-add|dns-update|dns-del|authuser-list|authuser-add|authuser-del|cache-info|cache-enable|cache-disable|cache-flush|cache-opcache-refresh|app-info|app-install|app-uninstall|site-https|site-https-issue|site-https-operation)
             plak_panel_require_connection "$@" || return 1
             plak_panel_infra "$action" "$@"
             ;;

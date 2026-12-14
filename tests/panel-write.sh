@@ -37,6 +37,11 @@ CF = "cf-token"
 state = {
     "server_polls": 0,
     "site_polls": 0,
+    "site_posts": 0,
+    "pub_posts": {"retry": 0, "confirm": 0, "remove": 0},
+    "pub_bodies": [],
+    "rename_patches": 0,
+    "rename_bodies": [],
     "purchase_posts": 0,
     "purchase_attempts": 0,
     "purchase_polls": 0,
@@ -69,6 +74,37 @@ def configuration(rec):
         "database_type": rec.get("database_type", "mysql"),
         "php_version": rec.get("php_version", "8.4"),
     }
+
+def publication(site_id, domain, status, record=None, error=None, retryable=False, previous=None):
+    return {
+        "site_id": site_id, "domain_id": 301, "hostname": domain, "status": status,
+        "edge_covered": True, "record": record,
+        "desired": {"type": "A", "name": "@", "content": "203.0.113.10", "proxied": False, "ttl": 1},
+        "confirmed": {"content": "203.0.113.10", "proxied": False} if status == "published" else None,
+        "previous_record": previous,
+        "previous_record_removal_available": previous is not None and status == "published",
+        "error_code": error, "retryable": retryable,
+        "last_attempt_at": "2026-01-01T00:00:00.000000Z",
+        "published_at": "2026-01-01T00:00:00.000000Z" if status == "published" else None,
+    }
+
+PUBS = {
+    12: publication(12, "shop.example", "published",
+        record={"id": "rec-shop", "type": "A", "relative_name": "@", "name": "shop.example",
+                "content": "203.0.113.10", "proxied": False, "provenance": "plak"},
+        previous={"id": "rec-old", "type": "A", "relative_name": "@", "content": "203.0.113.9",
+                  "proxied": False, "domain_id": 301}),
+    13: publication(13, "taken-dns.example", "conflict",
+        record={"id": "rec-foreign", "type": "A", "relative_name": "@", "name": "taken-dns.example",
+                "content": "198.51.100.77", "proxied": True, "provenance": None},
+        error="destination_conflict"),
+    14: publication(14, "pending.example", "manual", error="authorization_expired", retryable=True),
+    15: publication(15, "wait.example", "pending_provider", error="provider_unavailable", retryable=True),
+    16: publication(16, "slow.example", "publishing"),
+    21: publication(21, "old.example", "published",
+        record={"id": "rec-21", "type": "A", "relative_name": "@", "name": "old.example",
+                "content": "203.0.113.10", "proxied": False, "provenance": "plak"}),
+}
 
 def present(rec):
     return {
@@ -119,6 +155,11 @@ class H(http.server.BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         if url.path == "/__stats":
             self._json(200, {
+                "site_posts": state["site_posts"],
+                "pub_posts": state["pub_posts"],
+                "pub_bodies": state["pub_bodies"],
+                "rename_patches": state["rename_patches"],
+                "rename_bodies": state["rename_bodies"],
                 "purchase_posts": state["purchase_posts"],
                 "purchase_attempts": state["purchase_attempts"],
                 "purchase_polls": state["purchase_polls"],
@@ -294,10 +335,22 @@ class H(http.server.BaseHTTPRequestHandler):
         elif url.path == "/api/v1/sites/12":
             state["site_polls"] += 1
             status = "active" if state["site_polls"] >= 2 else "busy"
-            self._json(200, {"data": {"id": 12, "domain": "shop.example", "status": status}})
+            self._json(200, {"data": {"id": 12, "domain": "shop.example", "status": status,
+                                      "dns_publication": PUBS[12]}})
+        elif url.path in ("/api/v1/sites/13", "/api/v1/sites/14", "/api/v1/sites/15", "/api/v1/sites/16"):
+            sid = int(url.path.rsplit("/", 1)[1])
+            self._json(200, {"data": {"id": sid, "domain": PUBS[sid]["hostname"], "status": "active",
+                                      "dns_publication": PUBS[sid]}})
+        elif url.path == "/api/v1/accounts/77/sites/21":
+            self._json(200, {"data": {"id": 21, "domain": "old.example", "status": "active",
+                                      "dns_publication": PUBS[21]}})
         elif url.path == "/api/v1/sites":
-            self._json(200, {"current_page": 1, "per_page": 100, "total": 1, "last_page": 1,
-                             "data": [{"id": 12, "domain": "shop.example", "status": "active"}]})
+            self._json(200, {"current_page": 1, "per_page": 100, "total": 5, "last_page": 1,
+                             "data": [{"id": 12, "domain": "shop.example", "status": "active"},
+                                      {"id": 13, "domain": "taken-dns.example", "status": "active"},
+                                      {"id": 14, "domain": "pending.example", "status": "active"},
+                                      {"id": 15, "domain": "wait.example", "status": "active"},
+                                      {"id": 16, "domain": "slow.example", "status": "active"}]})
         else:
             self._json(404, {"code": "not_found", "message": "Not found.", "hint": ""})
 
@@ -408,6 +461,7 @@ class H(http.server.BaseHTTPRequestHandler):
         elif url == "/api/v1/servers/9/restart":
             self._json(200, {"data": {"id": 9, "restarted": True}})
         elif url == "/api/v1/sites":
+            state["site_posts"] += 1
             if body.get("domain") == "taken.example":
                 self._json(422, {"code": "site.domain_taken", "message": "Taken.", "hint": ""})
             elif body.get("server_id") == 8:
@@ -415,8 +469,61 @@ class H(http.server.BaseHTTPRequestHandler):
             else:
                 state["site_polls"] = 0
                 self._json(201, {"data": {"id": 12, "domain": body["domain"], "status": "busy"}})
+        elif "/dns-publication/" in url:
+            import re
+            m = re.match(r"^/api/v1/(?:accounts/77/)?sites/(\d+)/dns-publication/(retry|confirm-replacement|remove-previous)$", url)
+            if not m:
+                self._json(404, {"code": "not_found", "message": "Not found.", "hint": ""})
+                return
+            sid = int(m.group(1))
+            action = {"retry": "retry", "confirm-replacement": "confirm", "remove-previous": "remove"}[m.group(2)]
+            state["pub_posts"][action] += 1
+            state["pub_bodies"].append({"action": action, "path": url, "body": body})
+            if action == "confirm":
+                expected = body.get("expected") or {}
+                current = PUBS[sid]["record"] or {}
+                if expected.get("content") != current.get("content"):
+                    self._json(409, {"code": "domain.dns_record_conflict", "message": "The record changed.",
+                                     "retryable": False, "current": current})
+                    return
+                PUBS[sid] = publication(sid, PUBS[sid]["hostname"], "published",
+                    record={"id": current.get("id", "rec-new"), "type": "A", "relative_name": "@",
+                            "name": PUBS[sid]["hostname"], "content": "203.0.113.10",
+                            "proxied": False, "provenance": "plak"})
+            elif action == "retry":
+                PUBS[sid] = publication(sid, PUBS[sid]["hostname"], "published",
+                    record={"id": "rec-%d" % sid, "type": "A", "relative_name": "@",
+                            "name": PUBS[sid]["hostname"], "content": "203.0.113.10",
+                            "proxied": False, "provenance": "plak"})
+            elif action == "remove":
+                old = PUBS[sid]
+                PUBS[sid] = publication(sid, old["hostname"], "published", record=old["record"])
+            self._json(200, {"data": PUBS[sid]})
         else:
             self._json(404, {"code": "not_found", "message": "Not found.", "hint": ""})
+
+    def do_PATCH(self):
+        if self._auth() == "Bearer " + RO:
+            self._json(403, {"code": "personal_token.forbidden", "message": "Forbidden.", "hint": ""})
+            return
+        if not abilities.get(self._token()):
+            self._json(401, {"code": "personal_token.invalid", "message": "x", "hint": "y"})
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        url = urllib.parse.urlsplit(self.path).path
+        if url == "/api/v1/accounts/77/sites/21/settings":
+            state["rename_patches"] += 1
+            state["rename_bodies"].append({"path": url, "body": body})
+            new_domain = body.get("domain") or "old.example"
+            pub = publication(21, new_domain, "published",
+                record={"id": "rec-21", "type": "A", "relative_name": "@", "name": new_domain,
+                        "content": "203.0.113.10", "proxied": False, "provenance": "plak"},
+                previous={"id": "rec-prev", "type": "A", "relative_name": "@",
+                          "content": "203.0.113.50", "proxied": False, "domain_id": 301})
+            self._json(200, {"data": {"id": 21, "domain": new_domain, "dns_publication": pub}})
+            return
+        self._json(404, {"code": "not_found", "message": "Not found.", "hint": ""})
 
     def do_DELETE(self):
         if not self._can("servers:write"):
@@ -533,6 +640,106 @@ grep -q '"status":"active"' "$tmpdir/site.json" || fail "site active"
 ./plak.sh panel create-site --domain x.example --server 8 2>/dev/null && fail "not-ready accepted"
 ./plak.sh panel delete-site shop.example --yes --json > "$tmpdir/delsite.json" || fail "delete-site"
 grep -q '"deleted":true' "$tmpdir/delsite.json" || fail "delete-site json"
+python3 - "$tmpdir/site.json" "$tmpdir/delsite.json" <<'PY' || fail "create/delete dns_publication json"
+import json, sys
+created = json.load(open(sys.argv[1]))
+assert created["dns_publication"]["status"] == "published", created
+assert created["dns_publication"]["record"]["id"] == "rec-shop", created
+deleted = json.load(open(sys.argv[2]))
+assert deleted["deleted"] is True and deleted["dns_publication"] is None, deleted
+PY
+
+# --- site DNS publication (CLI-61): show, retry without re-creating, confirm, remove-previous ---
+./plak.sh panel dns-publication 13 > "$tmpdir/pub13.txt" || fail "dns-publication show"
+grep -q "DNS publication: conflict" "$tmpdir/pub13.txt" || fail "publication conflict line"
+grep -q "198.51.100.77" "$tmpdir/pub13.txt" || fail "publication current record"
+grep -q "dns-publication-confirm 13 --yes" "$tmpdir/pub13.txt" || fail "publication confirm hint"
+./plak.sh panel dns-publication taken-dns.example --json > "$tmpdir/pub13.json" || fail "publication show by domain"
+python3 - "$tmpdir/pub13.json" <<'PY' || fail "publication json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["site_id"] == 13 and r["dns_publication"]["status"] == "conflict", r
+assert "account_id" not in r, r
+PY
+
+curl -fsS http://127.0.0.1:18997/__stats > "$tmpdir/pub-before.json" || fail "pub stats before"
+./plak.sh panel dns-publication-retry 14 --json > "$tmpdir/pub-retry.json" || fail "dns-publication-retry"
+python3 - "$tmpdir/pub-retry.json" <<'PY' || fail "retry json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["dns_publication"]["status"] == "published", r
+PY
+curl -fsS http://127.0.0.1:18997/__stats > "$tmpdir/pub-after-retry.json" || fail "pub stats after retry"
+python3 - "$tmpdir/pub-before.json" "$tmpdir/pub-after-retry.json" <<'PY' || fail "retry reassociates without re-creating"
+import json, sys
+before = json.load(open(sys.argv[1]))
+after = json.load(open(sys.argv[2]))
+assert after["pub_posts"]["retry"] == before["pub_posts"]["retry"] + 1, (before, after)
+assert after["site_posts"] == before["site_posts"], (before, after)
+PY
+
+./plak.sh panel dns-publication-confirm 13 2>/dev/null && fail "confirm without --yes"
+curl -fsS http://127.0.0.1:18997/__stats > "$tmpdir/pub-confirm-before.json" || fail "pub stats confirm before"
+python3 - "$tmpdir/pub-confirm-before.json" <<'PY' || fail "confirm needs yes before post"
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s["pub_posts"]["confirm"] == 0, s
+PY
+./plak.sh panel dns-publication-confirm 13 --yes --json > "$tmpdir/pub-confirm.json" || fail "dns-publication-confirm"
+python3 - "$tmpdir/pub-confirm.json" <<'PY' || fail "confirm json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["dns_publication"]["status"] == "published", r
+PY
+curl -fsS http://127.0.0.1:18997/__stats > "$tmpdir/pub-confirm-after.json" || fail "pub stats confirm after"
+python3 - "$tmpdir/pub-confirm-after.json" <<'PY' || fail "confirm expected snapshot"
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s["pub_posts"]["confirm"] == 1, s
+last = s["pub_bodies"][-1]
+assert last["path"] == "/api/v1/sites/13/dns-publication/confirm-replacement", last
+assert last["body"]["expected"]["content"] == "198.51.100.77", last
+assert last["body"]["expected"]["id"] == "rec-foreign", last
+PY
+
+./plak.sh panel dns-publication-remove-previous 13 --yes 2>/dev/null && fail "remove-previous without previous accepted"
+./plak.sh panel dns-publication-remove-previous 12 --yes --json > "$tmpdir/pub-remove.json" || fail "dns-publication-remove-previous"
+python3 - "$tmpdir/pub-remove.json" <<'PY' || fail "remove-previous json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["dns_publication"]["status"] == "published", r
+assert r["dns_publication"]["previous_record"] is None, r
+PY
+
+set +e
+./plak.sh panel dns-publication 16 --wait 2 --poll 1 --json > "$tmpdir/pub-timeout.json" 2>/dev/null
+pub_timeout_rc=$?
+set -e
+[ "$pub_timeout_rc" = "3" ] || fail "publication timeout rc"
+python3 - "$tmpdir/pub-timeout.json" <<'PY' || fail "publication timeout json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["timed_out"] is True and r["dns_publication"]["status"] == "publishing", r
+assert r["resume_command"].startswith("plak panel dns-publication 16 --wait 2 --poll 1"), r
+PY
+
+# --- rename-site (CLI-61): shared only, surfaces the new publication ---
+curl -fsS http://127.0.0.1:18997/__stats > "$tmpdir/rename-before.json" || fail "rename stats before"
+./plak.sh panel rename-site 12 --domain new.example 2>"$tmpdir/rename-personal.err" && fail "personal rename accepted"
+grep -q "needs --account" "$tmpdir/rename-personal.err" || fail "personal rename hint"
+./plak.sh panel rename-site 21 --domain new.example --account 77 > "$tmpdir/rename-out.txt" || fail "rename-site account"
+grep -q "renamed to new.example" "$tmpdir/rename-out.txt" || fail "rename output"
+grep -q "dns-publication-remove-previous 21 --account 77" "$tmpdir/rename-out.txt" || fail "rename previous hint"
+curl -fsS http://127.0.0.1:18997/__stats > "$tmpdir/rename-after.json" || fail "rename stats after"
+python3 - "$tmpdir/rename-before.json" "$tmpdir/rename-after.json" <<'PY' || fail "rename patch path/body"
+import json, sys
+before = json.load(open(sys.argv[1]))
+after = json.load(open(sys.argv[2]))
+assert after["rename_patches"] == before["rename_patches"] + 1, (before, after)
+rec = after["rename_bodies"][-1]
+assert rec["path"] == "/api/v1/accounts/77/sites/21/settings", rec
+assert rec["body"] == {"domain": "new.example"}, rec
+PY
 
 # --- catalog: free account, reference prices, no Polar/checkout secrets ---
 ./plak.sh panel offers --json > "$tmpdir/offers.json" || fail "offers"

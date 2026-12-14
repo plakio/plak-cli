@@ -21,6 +21,11 @@ Usage:
   plak panel restart-server <id|name> [--account ID] [--yes] [--json]
   plak panel create-site --domain D --server <id|name> [--account ID] [--wait SECS] [--poll SECS] [--json]
   plak panel delete-site <id|domain> [--account ID] [--yes] [--json]
+  plak panel rename-site <site> --domain NEW [--account ID] [--wait SECS] [--poll SECS] [--json] (shared accounts only)
+  plak panel dns-publication <site> [--account ID] [--wait SECS] [--poll SECS] [--json]
+  plak panel dns-publication-retry <site> [--account ID] [--wait SECS] [--poll SECS] [--json]
+  plak panel dns-publication-confirm <site> [--account ID] [--yes] [--json]
+  plak panel dns-publication-remove-previous <site> [--account ID] [--yes] [--json]
 
 Create and operate panel servers and sites (write API). Without --account the
 command uses the personal workspace. With --account ID it uses
@@ -70,6 +75,20 @@ instead of creating another one. OS/database/PHP are part of the local purchase
 fingerprint: changing them with the same --name never silently reuses the
 previous request. Legacy create-server may answer servers.purchase_required; it
 never falls back to global or comped creation and is personal-only.
+
+Site DNS publication (CLI-61): create-site, rename-site and delete-site
+report the panel-tracked DNS publication of the site (dns_publication).
+The panel writes the provider record; the CLI never creates DNS records
+for a site by itself and never repeats a creation POST to drive DNS.
+Resume a pending publication with dns-publication-retry (it reassociates
+the existing site/operation), compare and confirm a destination conflict
+with dns-publication-confirm, and clean up the pre-rename record with
+dns-publication-remove-previous. Statuses: published, pending,
+publishing, pending_provider, conflict, manual. Writes need the
+sites:write token scope; publishing/replacing also needs the
+domains.publish grant and a dns.write-capable connection in the account
+(the panel enforces both). rename-site is shared-account only: personal
+site rename has no panel API route.
 HELP
 }
 
@@ -107,6 +126,27 @@ plak_panel_write_call() {
                                 plak_ui_error "Token lacks the billing:request scope. Grant it in the panel (Perfil > API Keys, tick billing:request). It can request a purchase and check its status; it cannot approve or pay."
                             fi
                             ;;
+                        */dns/records*)
+                            plak_ui_error "DNS record writes need the domains:dns-write token scope plus the dns.create/dns.update/dns.delete grant in $(plak_panel_account_text). The CLI did not retry another account; grant it in Perfil > API Keys or ask the owner."
+                            ;;
+                        */registrar/*)
+                            plak_ui_error "Registrar operations need the domains:read token scope, the domainRequests.create grant, and the registrar.read capability on that connection in $(plak_panel_account_text). The CLI did not retry another account or connection."
+                            ;;
+                        */domain-requests*)
+                            plak_ui_error "Domain requests need the domains:requests token scope plus the matching domainRequests grant in $(plak_panel_account_text). The CLI did not retry another account."
+                            ;;
+                        */tls)
+                            plak_ui_error "Zone TLS writes need the domains:tls-write token scope plus the tls.edge (visitor settings) or tls.origin (origin mode) grant in $(plak_panel_account_text). The CLI did not retry another account."
+                            ;;
+                        */https/*)
+                            plak_ui_error "Site HTTPS operations need the sites:write token scope and the matching certificates.create grant in $(plak_panel_account_text). The CLI did not retry another account."
+                            ;;
+                        */dns-publication/*)
+                            plak_ui_error "Site DNS publication writes need the sites:write token scope and, to publish or replace records, the domains.publish grant in $(plak_panel_account_text). The CLI did not retry another account."
+                            ;;
+                        */domain-connections*|*/domains*)
+                            plak_ui_error "This domain operation needs the account owner and the domains:manage token scope in $(plak_panel_account_text). The CLI did not retry another account; pair with 'plak connect --domains' or grant it in Perfil > API Keys."
+                            ;;
                         *"/accounts/"*)
                             plak_ui_error "The account or the delegated action was not granted for this token. Ask the organization owner to review your access; the CLI did not retry the personal workspace."
                             ;;
@@ -119,7 +159,32 @@ plak_panel_write_call() {
                     plak_ui_error "Account blocked. Contact support."
                     ;;
                 *)
-                    plak_ui_error "$(plak_connect_json_get "$PLAK_HTTP_BODY" "message")"
+                    case "$path" in
+                        */dns/records*)
+                            plak_ui_error "This DNS record write was not granted for this token in $(plak_panel_account_text) (domains:dns-write scope + dns.create/dns.update/dns.delete grant required). The CLI did not retry another account."
+                            ;;
+                        */registrar/*)
+                            plak_ui_error "This registrar operation was not granted for this token on that connection in $(plak_panel_account_text) (domains:read scope + domainRequests.create grant + registrar.read capability required). The CLI did not retry another account or connection."
+                            ;;
+                        */domain-requests*)
+                            plak_ui_error "This domain request operation was not granted for this token in $(plak_panel_account_text) (domains:requests scope + domainRequests grant required). The CLI did not retry another account."
+                            ;;
+                        */tls)
+                            plak_ui_error "This TLS write was not granted for this token in $(plak_panel_account_text) (domains:tls-write scope + tls.edge/tls.origin grant required). The CLI did not retry another account."
+                            ;;
+                        */https/*)
+                            plak_ui_error "This HTTPS operation was not granted for this token in $(plak_panel_account_text) (sites:write scope + certificates.create grant required). The CLI did not retry another account."
+                            ;;
+                        */dns-publication/*)
+                            plak_ui_error "This site DNS publication write was not granted for this token in $(plak_panel_account_text) (sites:write scope + domains.publish grant required to publish/replace). The CLI did not retry another account."
+                            ;;
+                        */domain-connections*|*/domains*)
+                            plak_ui_error "This domain operation was not granted for this token in $(plak_panel_account_text) (owner + domains:manage required). The CLI did not retry another account."
+                            ;;
+                        *)
+                            plak_ui_error "$(plak_connect_json_get "$PLAK_HTTP_BODY" "message")"
+                            ;;
+                    esac
                     ;;
             esac
             return 1
@@ -1513,6 +1578,319 @@ plak_panel_restart_server() {
     [ "$json" -eq 1 ] && printf '{"restarted":true,"id":%s}\n' "$id" || plak_ui_success "Server $id is restarting."
 }
 
+# --- Site DNS publication (CLI-61) ---------------------------------------
+# The panel tracks one DNS publication per site hostname and writes the
+# provider record itself. The CLI only reports the state and resumes the
+# existing operation (retry/confirm/remove); it never repeats a site
+# creation POST or writes zone DNS for a site on its own.
+
+# Extract the publication object from any panel document on stdin.
+# Prints the object JSON, or "null" when none is tracked.
+plak_panel_dns_publication_extract() {
+    python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("null")
+    raise SystemExit(0)
+def found(value):
+    if isinstance(value, dict) and "site_id" in value and "status" in value:
+        print(json.dumps(value, sort_keys=True))
+        return True
+    return False
+if isinstance(doc, dict):
+    data = doc.get("data", doc)
+    if isinstance(data, dict):
+        if isinstance(data.get("dns_publication"), dict):
+            print(json.dumps(data["dns_publication"], sort_keys=True))
+            raise SystemExit(0)
+        if found(data):
+            raise SystemExit(0)
+    if isinstance(doc.get("dns_publication"), dict):
+        print(json.dumps(doc["dns_publication"], sort_keys=True))
+        raise SystemExit(0)
+print("null")
+'
+}
+
+# Render one publication (stdin: object JSON or "null") with next actions.
+# Env: PLAK_PUB_SEL (selector for resume commands), PLAK_PUB_ACCOUNT (id or "").
+plak_panel_dns_publication_render() {
+    PLAK_PUB_SEL="${PLAK_PUB_SEL:-}" PLAK_PUB_ACCOUNT="${PLAK_PUB_ACCOUNT:-}" python3 -c '
+import json, os, sys
+try:
+    pub = json.load(sys.stdin)
+except Exception:
+    pub = None
+sel = os.environ.get("PLAK_PUB_SEL", "")
+suffix = (" --account " + os.environ["PLAK_PUB_ACCOUNT"]) if os.environ.get("PLAK_PUB_ACCOUNT") else ""
+def cmd(action):
+    return "plak panel %s %s%s" % (action, sel, suffix)
+if not isinstance(pub, dict):
+    print("DNS publication: none tracked for this site.")
+    print("Next: claim a provider zone covering the site hostname (plak panel domains list/add), then retry publication.")
+    raise SystemExit(0)
+status = pub.get("status") or "unknown"
+hostname = pub.get("hostname") or "?"
+print("DNS publication: %s for %s%s" % (status, hostname, (" (error: %s)" % pub["error_code"]) if pub.get("error_code") else ""))
+rec = pub.get("record") if isinstance(pub.get("record"), dict) else None
+desired = pub.get("desired") if isinstance(pub.get("desired"), dict) else {}
+def fmt_record(r):
+    if not isinstance(r, dict):
+        return None
+    return "%s %s -> %s%s" % (
+        r.get("type") or "?", r.get("relative_name") or r.get("name") or "?",
+        r.get("content") or "-", " (proxied)" if r.get("proxied") else "")
+if rec:
+    prov = (" [%s]" % rec["provenance"]) if rec.get("provenance") else ""
+    print("  Current record: %s%s" % (fmt_record(rec), prov))
+if desired.get("content"):
+    print("  Desired record: %s %s -> %s%s" % (
+        desired.get("type") or "A", desired.get("name") or "@", desired.get("content"),
+        " (proxied)" if desired.get("proxied") else ""))
+prev = pub.get("previous_record") if isinstance(pub.get("previous_record"), dict) else None
+if prev:
+    print("  Previous record kept: %s" % fmt_record(prev))
+if pub.get("published_at"):
+    print("  Published at: %s" % pub["published_at"])
+hints = {
+    "zone_not_linked": "No claimed zone covers this hostname. Claim it first (plak panel domains list / add), then retry.",
+    "authorization_expired": "Reconnect the provider account (plak panel domains connect), then retry.",
+    "capability_missing": "The connection lacks the dns.write capability. Reconnect granting it (plak panel domains connect --capability dns.read --capability dns.write), then retry.",
+    "edge_not_covered": "The proxied record needs edge coverage for this hostname. Reconnect or adjust the zone proxy settings, then retry.",
+    "publish_not_permitted": "Publishing needs the domains.publish grant in this account (and sites:write). Ask the owner to review access.",
+    "authorization_missing": "No usable provider authorization context. Reconnect the provider (plak panel domains connect), then retry.",
+    "destination_unavailable": "The server has no public destination yet. Wait for provisioning, then retry.",
+    "provider_rate_limited": "The provider rate limited the write. Wait, then retry.",
+    "provider_unavailable": "The provider could not complete the write. Retry shortly.",
+    "zone_not_found": "The provider zone was not found for this connection. Reconnect the account, then retry.",
+    "zone_mismatch": "The zone no longer belongs to the connected account. Reconnect/reclaim the domain, then retry.",
+}
+if status == "published":
+    if pub.get("previous_record_removal_available"):
+        print("Next: remove the previous record left by the rename: %s --yes" % cmd("dns-publication-remove-previous"))
+elif status in ("pending", "publishing"):
+    print("Next: follow progress without re-creating anything: %s --wait 300" % cmd("dns-publication"))
+elif status == "pending_provider":
+    print("Next: provider confirmation is pending; reassociate the existing operation: %s" % cmd("dns-publication-retry"))
+elif status == "conflict":
+    print("Next: compare the current and desired records above, then replace explicitly: %s --yes" % cmd("dns-publication-confirm"))
+elif status == "manual":
+    hint = hints.get(pub.get("error_code") or "")
+    if hint:
+        print("Next: %s" % hint)
+    if pub.get("retryable"):
+        print("Next: retry on the existing operation: %s" % cmd("dns-publication-retry"))
+    else:
+        print("Next: fix the cause above, then: %s" % cmd("dns-publication-retry"))
+else:
+    print("Next: check the state in the panel: %s" % cmd("dns-publication"))
+'
+}
+
+# Fetch the publication for a site id into PLAK_PUB_JSON (object or "null").
+plak_panel_dns_publication_fetch() {
+    local site_id="$1"
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/sites/$site_id" || return 1
+    PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+    [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+}
+
+plak_panel_dns_publication_status() {
+    printf '%s' "${PLAK_PUB_JSON:-null}" | python3 -c '
+import json, sys
+try:
+    pub = json.load(sys.stdin)
+except Exception:
+    pub = None
+print(pub.get("status") or "" if isinstance(pub, dict) else "")
+'
+}
+
+# Poll GET site detail while publication is pending/publishing. Args:
+# site_id wait poll. Sets PLAK_PUB_TIMED_OUT. Returns 0 settled, 3 timeout.
+plak_panel_dns_publication_poll() {
+    local site_id="$1" wait_secs="$2" poll_secs="$3"
+    local elapsed=0 status
+    PLAK_PUB_TIMED_OUT=0
+    while :; do
+        status=$(plak_panel_dns_publication_status)
+        case "$status" in
+            pending|publishing) ;;
+            *) return 0 ;;
+        esac
+        if [ "$elapsed" -ge "$wait_secs" ]; then
+            PLAK_PUB_TIMED_OUT=1
+            return 3
+        fi
+        sleep "$poll_secs"
+        elapsed=$((elapsed + poll_secs))
+        plak_panel_dns_publication_fetch "$site_id" || return 1
+    done
+}
+
+# Emit PLAK_PUB_JSON per PUB_JSON_MODE (human render or stable --json).
+plak_panel_dns_publication_emit() {
+    local site_id="$1" sel="$2" json="$3" wait_secs="${4:-0}" poll_secs="${5:-10}"
+    if [ "$json" = "1" ]; then
+        PLAK_PUB_SITE_ID="$site_id" PLAK_PUB_WAIT="$wait_secs" PLAK_PUB_POLL="$poll_secs" \
+        PLAK_PUB_TIMED_OUT="${PLAK_PUB_TIMED_OUT:-0}" PLAK_PUB_OBJ="${PLAK_PUB_JSON:-null}" \
+        PLAK_PUB_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}" PLAK_PUB_SEL="$sel" python3 -c '
+import json, os
+try:
+    pub = json.loads(os.environ.get("PLAK_PUB_OBJ", "null"))
+except Exception:
+    pub = None
+out = {"site_id": int(os.environ["PLAK_PUB_SITE_ID"]), "dns_publication": pub}
+if os.environ.get("PLAK_PUB_ACCOUNT_ID"):
+    out["account_id"] = int(os.environ["PLAK_PUB_ACCOUNT_ID"])
+if os.environ.get("PLAK_PUB_TIMED_OUT") == "1":
+    out["timed_out"] = True
+    suffix = (" --account " + os.environ["PLAK_PUB_ACCOUNT_ID"]) if os.environ.get("PLAK_PUB_ACCOUNT_ID") else ""
+    out["resume_command"] = "plak panel dns-publication %s --wait %s --poll %s%s" % (
+        os.environ.get("PLAK_PUB_SEL", ""), os.environ.get("PLAK_PUB_WAIT", "0"),
+        os.environ.get("PLAK_PUB_POLL", "10"), suffix)
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+'
+        return 0
+    fi
+    PLAK_PUB_SEL="$sel"
+    PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+    printf '%s' "${PLAK_PUB_JSON:-null}" | plak_panel_dns_publication_render
+    if [ "${PLAK_PUB_TIMED_OUT:-0}" = "1" ]; then
+        local suffix=""
+        plak_panel_has_account && suffix=" --account $PLAK_PANEL_ACCOUNT_ID"
+        echo "Still pending after ${wait_secs}s. Resume with 'plak panel dns-publication $sel --wait $wait_secs --poll $poll_secs$suffix'; do not re-create the site."
+    fi
+}
+
+plak_panel_dns_publication_cmd() {
+    local action="$1"; shift
+    local sel="" wait_secs=0 poll_secs=10 json=0 yes=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --wait) wait_secs="$2"; shift 2 ;;
+            --poll) poll_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --yes|-y) yes=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ -z "$sel" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                sel="$1"; shift 1 ;;
+        esac
+    done
+    [ -n "$sel" ] || { plak_ui_error "Usage: plak panel $action <site> [--json]"; return 1; }
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    local site_id
+    site_id=$(plak_panel_wp_site "$sel") || return 1
+    PLAK_PUB_TIMED_OUT=0
+
+    case "$action" in
+        dns-publication)
+            plak_panel_dns_publication_fetch "$site_id" || return 1
+            if [ "$wait_secs" -gt 0 ]; then
+                local rc=0
+                plak_panel_dns_publication_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+                plak_panel_dns_publication_emit "$site_id" "$sel" "$json" "$wait_secs" "$poll_secs"
+                return "$rc"
+            fi
+            ;;
+        dns-publication-retry)
+            # Reassociates the existing site/publication operation; this is
+            # never a new site creation.
+            plak_panel_write_call POST "/api/v1/sites/$site_id/dns-publication/retry" "" || return 1
+            PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+            [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+            if [ "$wait_secs" -gt 0 ]; then
+                local rc=0
+                plak_panel_dns_publication_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+                plak_panel_dns_publication_emit "$site_id" "$sel" "$json" "$wait_secs" "$poll_secs"
+                return "$rc"
+            fi
+            ;;
+        dns-publication-confirm)
+            plak_panel_dns_publication_fetch "$site_id" || return 1
+            local status
+            status=$(plak_panel_dns_publication_status)
+            if [ "$status" != "conflict" ]; then
+                plak_ui_error "Site $sel has no DNS conflict to confirm (publication status: ${status:-none}). Nothing was replaced."
+                return 1
+            fi
+            local expected summary hostname
+            expected=$(printf '%s' "$PLAK_PUB_JSON" | python3 -c '
+import json, sys
+pub = json.load(sys.stdin)
+rec = pub.get("record") if isinstance(pub.get("record"), dict) else {}
+keys = ("id", "type", "relative_name", "content", "proxied", "ttl", "priority")
+print(json.dumps({k: rec[k] for k in keys if k in rec and rec[k] is not None}, sort_keys=True))
+')
+            summary=$(printf '%s' "$PLAK_PUB_JSON" | python3 -c '
+import json, sys
+pub = json.load(sys.stdin)
+rec = pub.get("record") or {}
+desired = pub.get("desired") or {}
+print("%s -> %s | desired %s -> %s" % (
+    rec.get("relative_name") or rec.get("name") or "?", rec.get("content") or "-",
+    desired.get("name") or "?", desired.get("content") or "-"))
+')
+            hostname=$(plak_connect_json_get "$PLAK_PUB_JSON" "hostname")
+            plak_panel_write_confirm "Replace the current DNS record for ${hostname:-$sel} ($summary) with the site's desired record?" "$yes" || return 1
+            [ -n "$expected" ] && [ "$expected" != "{}" ] || { plak_ui_error "No current record snapshot to confirm against. Re-check with 'plak panel dns-publication $sel'."; return 1; }
+            local body
+            body=$(PLAK_EXP="$expected" python3 -c 'import json, os; print(json.dumps({"expected": json.loads(os.environ["PLAK_EXP"])}))')
+            plak_panel_write_call POST "/api/v1/sites/$site_id/dns-publication/confirm-replacement" "$body" || return 1
+            PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+            [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+            ;;
+        dns-publication-remove-previous)
+            plak_panel_dns_publication_fetch "$site_id" || return 1
+            local available
+            available=$(printf '%s' "$PLAK_PUB_JSON" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin).get("previous_record_removal_available") else "false")' 2>/dev/null)
+            if [ "$available" != "true" ]; then
+                plak_ui_error "Site $sel has no previous DNS record available for removal. Nothing was deleted."
+                return 1
+            fi
+            local prev_summary
+            prev_summary=$(printf '%s' "$PLAK_PUB_JSON" | python3 -c '
+import json, sys
+pub = json.load(sys.stdin)
+prev = pub.get("previous_record") or {}
+print("%s %s -> %s" % (prev.get("type") or "?", prev.get("relative_name") or "?", prev.get("content") or "-"))
+')
+            plak_panel_write_confirm "Remove the previous DNS record ($prev_summary) left by the rename?" "$yes" || return 1
+            plak_panel_write_call POST "/api/v1/sites/$site_id/dns-publication/remove-previous" "{}" || return 1
+            PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+            [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+            ;;
+    esac
+    plak_panel_dns_publication_emit "$site_id" "$sel" "$json" "$wait_secs" "$poll_secs"
+}
+
+plak_panel_create_site_json() {
+    # Env: PLAK_CS_ID PLAK_CS_DOMAIN PLAK_CS_STATUS ("" = immediate shape)
+    # PLAK_CS_PUB (publication JSON or "null")
+    PLAK_CS_ID="${CS_ID:-}" PLAK_CS_DOMAIN="${CS_DOMAIN:-}" PLAK_CS_STATUS="${CS_STATUS:-}" \
+    PLAK_CS_PUB="${CS_PUB:-null}" python3 -c '
+import json, os
+try:
+    pub = json.loads(os.environ.get("PLAK_CS_PUB", "null"))
+except Exception:
+    pub = None
+out = {"created": True, "id": int(os.environ["PLAK_CS_ID"]), "domain": os.environ["PLAK_CS_DOMAIN"]}
+if os.environ.get("PLAK_CS_STATUS"):
+    out["status"] = os.environ["PLAK_CS_STATUS"]
+out["dns_publication"] = pub
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+'
+}
+
 plak_panel_create_site() {
     local domain="" server_sel="" wait_secs=600 poll_secs=15 json=0
     while [ $# -gt 0 ]; do
@@ -1528,7 +1906,7 @@ plak_panel_create_site() {
     [ -n "$domain" ] && [ -n "$server_sel" ] || { plak_ui_error "Missing required flags: --domain --server <id|name>."; return 1; }
     local server_id
     server_id=$(plak_panel_resolve_server "$server_sel") || return 1
-    local body id status
+    local body id status pub
     body=$(PLAK_D="$domain" PLAK_S="$server_id" python3 -c '
 import json, os
 print(json.dumps({"domain": os.environ["PLAK_D"], "server_id": int(os.environ["PLAK_S"])}))
@@ -1536,18 +1914,41 @@ print(json.dumps({"domain": os.environ["PLAK_D"], "server_id": int(os.environ["P
     plak_panel_write_call POST "/api/v1/sites" "$body" || return 1
     id=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.id")
     status=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.status")
+    pub=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+    [ -n "$pub" ] || pub="null"
     [ -n "$id" ] || { plak_ui_error "Invalid creation response."; return 1; }
     if [ "$status" = "active" ]; then
-        [ "$json" -eq 1 ] && printf '{"created":true,"id":%s,"domain":%s}\n' "$id" "$(plak_json_string "$domain")" || plak_ui_success "Site $domain created (id $id)."
+        if [ "$json" -eq 1 ]; then
+            CS_ID="$id" CS_DOMAIN="$domain" CS_PUB="$pub" plak_panel_create_site_json
+        else
+            plak_ui_success "Site $domain created (id $id)."
+            PLAK_PUB_SEL="$id"; PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+            printf '%s' "$pub" | plak_panel_dns_publication_render
+        fi
         return 0
     fi
     [ "$json" -eq 0 ] && echo "Site $domain provisioning (status: ${status:-busy}). Waiting up to ${wait_secs}s..."
     if plak_panel_poll_active sites "$id" "$wait_secs" "$poll_secs" "$json"; then
-        [ "$json" -eq 1 ] && printf '{"created":true,"id":%s,"domain":%s,"status":"active"}\n' "$id" "$(plak_json_string "$domain")" || plak_ui_success "Site $domain is active."
+        pub=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+        [ -n "$pub" ] || pub="null"
+        if [ "$json" -eq 1 ]; then
+            CS_ID="$id" CS_DOMAIN="$domain" CS_STATUS="active" CS_PUB="$pub" plak_panel_create_site_json
+        else
+            plak_ui_success "Site $domain is active."
+            PLAK_PUB_SEL="$id"; PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+            printf '%s' "$pub" | plak_panel_dns_publication_render
+        fi
         return 0
     else
         local rc=$?
-        [ "$json" -eq 1 ] && printf '{"created":true,"id":%s,"domain":%s,"status":"unknown"}\n' "$id" "$(plak_json_string "$domain")"
+        pub=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+        [ -n "$pub" ] || pub="null"
+        if [ "$json" -eq 1 ]; then
+            CS_ID="$id" CS_DOMAIN="$domain" CS_STATUS="unknown" CS_PUB="$pub" plak_panel_create_site_json
+        elif [ "$pub" != "null" ]; then
+            PLAK_PUB_SEL="$id"; PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+            printf '%s' "$pub" | plak_panel_dns_publication_render
+        fi
         return "$rc"
     fi
 }
@@ -1558,7 +1959,7 @@ plak_panel_delete_site() {
         case "$1" in --yes|-y) yes=1; shift 1 ;; --json) json=1; shift 1 ;; -*) plak_ui_error "Unknown flag: $1"; return 1 ;; *) sel="$1"; shift 1 ;; esac
     done
     [ -n "$sel" ] || { plak_ui_error "Usage: plak panel delete-site <id|domain> [--yes]"; return 1; }
-    local id="$sel" body=""
+    local id="$sel" body="" pub_preview="null"
     if [[ ! "$sel" =~ ^[0-9]+$ ]]; then
         plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/sites?page=1&per_page=100" || return 1
         id=$(PLAK_JSON_DOC="$PLAK_PANEL_JSON" PLAK_SEL="$sel" python3 -c '
@@ -1583,8 +1984,104 @@ for item in json.loads(os.environ["PLAK_JSON_DOC"]).get("data", []):
 import json, os
 print(json.dumps({"domain": os.environ["PLAK_D"], "confirmation": os.environ["PLAK_C"]}))
 ')
+        pub_preview=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+        [ -n "$pub_preview" ] || pub_preview="null"
+        if [ "$pub_preview" != "null" ]; then
+            local pub_status pub_host
+            pub_status=$(printf '%s' "$pub_preview" | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get("status") or "?")' 2>/dev/null)
+            pub_host=$(plak_connect_json_get "$pub_preview" "hostname")
+            echo "DNS publication for this site: ${pub_status} (${pub_host:-$pdomain})."
+        fi
     fi
     plak_panel_write_confirm "Delete panel site '$sel' (id $id)? This cannot be undone." "$yes" || return 1
     plak_panel_write_call DELETE "/api/v1/sites/$id" "$body" || return 1
-    [ "$json" -eq 1 ] && printf '{"deleted":true,"id":%s}\n' "$id" || plak_ui_success "Site $id deleted."
+    if [ "$json" -eq 1 ]; then
+        PLAK_DEL_ID="$id" PLAK_DEL_PUB="$pub_preview" python3 -c '
+import json, os
+try:
+    pub = json.loads(os.environ.get("PLAK_DEL_PUB", "null"))
+except Exception:
+    pub = None
+print(json.dumps({"deleted": True, "id": int(os.environ["PLAK_DEL_ID"]), "dns_publication": pub}, sort_keys=True, separators=(",", ":")))
+'
+    else
+        plak_ui_success "Site $id deleted."
+        echo "The panel removes the Plak-created DNS record for this site when unchanged; reused records are kept."
+    fi
+}
+
+plak_panel_rename_site() {
+    local sel="" domain="" wait_secs=0 poll_secs=10 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --domain)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --domain."; return 1; }
+                domain="$2"; shift 2 ;;
+            --domain=*) domain="${1#*=}"; shift 1 ;;
+            --wait) wait_secs="$2"; shift 2 ;;
+            --poll) poll_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ -z "$sel" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                sel="$1"; shift 1 ;;
+        esac
+    done
+    [ -n "$sel" ] && [ -n "$domain" ] || { plak_ui_error "Usage: plak panel rename-site <site> --domain NEW [--account ID] [--json]"; return 1; }
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    if ! plak_panel_has_account; then
+        plak_ui_error "rename-site needs --account ID: personal site rename has no panel API route on this panel. Use the web panel for a personal site; nothing was sent."
+        return 1
+    fi
+    domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+    if ! [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$ ]] || [ "${#domain}" -gt 253 ]; then
+        plak_ui_error "Invalid --domain '$domain': use a plain hostname like newsite.example."
+        return 1
+    fi
+    local site_id
+    site_id=$(plak_panel_wp_site "$sel") || return 1
+    local body
+    body=$(PLAK_D="$domain" python3 -c 'import json, os; print(json.dumps({"domain": os.environ["PLAK_D"]}))')
+    plak_panel_write_call PATCH "/api/v1/sites/$site_id/settings" "$body" || return 1
+    PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+    [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+    PLAK_PUB_TIMED_OUT=0
+    local rc=0
+    if [ "$wait_secs" -gt 0 ]; then
+        plak_panel_dns_publication_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+    fi
+    if [ "$json" -eq 1 ]; then
+        PLAK_RN_ID="$site_id" PLAK_RN_DOMAIN="$domain" PLAK_RN_PUB="$PLAK_PUB_JSON" \
+        PLAK_RN_TIMED_OUT="${PLAK_PUB_TIMED_OUT:-0}" PLAK_RN_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" \
+        PLAK_RN_WAIT="$wait_secs" PLAK_RN_POLL="$poll_secs" python3 -c '
+import json, os
+try:
+    pub = json.loads(os.environ.get("PLAK_RN_PUB", "null"))
+except Exception:
+    pub = None
+out = {"id": int(os.environ["PLAK_RN_ID"]), "domain": os.environ["PLAK_RN_DOMAIN"], "dns_publication": pub}
+if os.environ.get("PLAK_RN_ACCOUNT"):
+    out["account_id"] = int(os.environ["PLAK_RN_ACCOUNT"])
+if os.environ.get("PLAK_RN_TIMED_OUT") == "1":
+    out["timed_out"] = True
+    out["resume_command"] = "plak panel dns-publication %s --wait %s --poll %s --account %s" % (
+        os.environ["PLAK_RN_ID"], os.environ.get("PLAK_RN_WAIT", "0"),
+        os.environ.get("PLAK_RN_POLL", "10"), os.environ.get("PLAK_RN_ACCOUNT", ""))
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+'
+    else
+        plak_ui_success "Site #$site_id renamed to $domain in $(plak_panel_account_text)."
+        PLAK_PUB_SEL="$site_id"; PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+        printf '%s' "$PLAK_PUB_JSON" | plak_panel_dns_publication_render
+        if [ "${PLAK_PUB_TIMED_OUT:-0}" = "1" ]; then
+            echo "DNS publication still pending after ${wait_secs}s. Resume with 'plak panel dns-publication $site_id --wait $wait_secs --poll $poll_secs --account $PLAK_PANEL_ACCOUNT_ID'."
+        fi
+    fi
+    return "$rc"
 }

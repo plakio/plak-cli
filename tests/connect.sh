@@ -37,7 +37,7 @@ PLAK_PANEL_DEV_URL="http://127.0.0.1:9" plak_connect_resolve_panel --dev >/dev/n
 cat > "$tmpdir/stub.py" <<'PY'
 import http.server, json
 DEFAULT_SCOPES = ["user:read", "ssh:authorize"]
-state = {"polls": 0, "approved": False, "grant_billing": False,
+state = {"polls": 0, "approved": False, "grant_billing": False, "grant_domains": False,
          "requested": [], "scopes": list(DEFAULT_SCOPES)}
 class H(http.server.BaseHTTPRequestHandler):
     def _json(self, code, obj):
@@ -52,7 +52,7 @@ class H(http.server.BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
             abilities = body.get("abilities", [])
-            if abilities and abilities != ["billing:request"]:
+            if abilities and not set(abilities) <= {"billing:request", "domains:manage", "domains:read"}:
                 self._json(422, {"code": "validation.failed", "message": "Pairing scopes are panel-owned.", "hint": ""})
                 return
             state["requested"] = abilities
@@ -61,6 +61,10 @@ class H(http.server.BaseHTTPRequestHandler):
             state["scopes"] = list(DEFAULT_SCOPES)
             if "billing:request" in abilities and state["grant_billing"]:
                 state["scopes"].append("billing:request")
+            if {"domains:manage", "domains:read"} & set(abilities) and state["grant_domains"]:
+                for scope in ("domains:manage", "domains:read"):
+                    if scope in abilities:
+                        state["scopes"].append(scope)
             self._json(201, {"pending_token": "test-pending-token",
                              "pairing_code": "TESTCODE1",
                              "approve_url": "http://127.0.0.1:18993/cli/approve/TESTCODE1",
@@ -91,10 +95,17 @@ class H(http.server.BaseHTTPRequestHandler):
         elif self.path == "/__grant/0":
             state["grant_billing"] = False
             self._json(200, {"grant_billing": False})
+        elif self.path == "/__grant-domains/1":
+            state["grant_domains"] = True
+            self._json(200, {"grant_domains": True})
+        elif self.path == "/__grant-domains/0":
+            state["grant_domains"] = False
+            self._json(200, {"grant_domains": False})
         elif self.path == "/__stats":
             self._json(200, {"requested": state["requested"],
                              "scopes": state["scopes"],
-                             "grant_billing": state["grant_billing"]})
+                             "grant_billing": state["grant_billing"],
+                             "grant_domains": state["grant_domains"]})
         elif self.path == "/access-page":
             body = b"<html>Cloudflare Access login</html>"
             self.send_response(403)
@@ -146,11 +157,13 @@ r = json.loads(raw)
 assert r["connected"] is True and r["user"]["email"] == "stub@example.test"
 assert set(r["scopes"]) == {"user:read", "ssh:authorize"}, r
 assert r["billing_granted"] is False, r
+assert r["domains_granted"] is False, r
 assert "test-pending-token" not in raw
 PY
 ./plak.sh connect status > "$tmpdir/status.txt" || fail "status text"
 grep -q "Scopes: user:read, ssh:authorize" "$tmpdir/status.txt" || fail "status scopes"
 grep -q "Purchases: not available" "$tmpdir/status.txt" || fail "status purchases"
+grep -q "Domains: not available" "$tmpdir/status.txt" || fail "status domains"
 grep -q "test-pending-token" "$tmpdir/status.txt" && fail "secret in status text"
 
 # --- --billing granted: request + store billing:request ---
@@ -213,6 +226,33 @@ PY
 # --- invalid manual key keeps the working connection ---
 printf 'bogus|token' | ./plak.sh connect --manual --panel "$PANEL" --token-stdin 2>/dev/null && fail "bogus accepted"
 ./plak.sh connect status >/dev/null || fail "good connection lost after bogus"
+
+# --- --domains granted: request domains:manage + domains:read at pairing ---
+./plak.sh disconnect --yes >/dev/null || fail "disconnect before domains"
+curl -fsS "$PANEL/__grant-domains/1" >/dev/null || fail "grant domains mode"
+./plak.sh connect --panel "$PANEL" --domains --no-open --poll 1 --wait 30 --json > "$tmpdir/domains-granted.json" || fail "domains granted connect"
+python3 - "$tmpdir/domains-granted.json" <<'PY' || fail "domains granted json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["connected"] is True, r
+assert r["domains_granted"] is True, r
+assert "domains:manage" in r["scopes"] and "domains:read" in r["scopes"], r
+assert "test-pending-token" not in open(sys.argv[1]).read()
+PY
+curl -fsS "$PANEL/__stats" > "$tmpdir/stats-domains.json"
+python3 - "$tmpdir/stats-domains.json" <<'PY' || fail "domains pairing request"
+import json, sys
+stats = json.load(open(sys.argv[1]))
+assert stats["requested"] == ["domains:manage", "domains:read"], stats
+PY
+./plak.sh connect status --json > "$tmpdir/status-domains.json" || fail "domains status"
+python3 - "$tmpdir/status-domains.json" <<'PY' || fail "domains status json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["domains_granted"] is True, r
+PY
+./plak.sh connect status > "$tmpdir/status-domains.txt" || fail "domains status text"
+grep -q "Domains: available" "$tmpdir/status-domains.txt" || fail "status domains text"
 
 # --- HTML access page is detected, not treated as API ---
 source ./plak.sh >/dev/null

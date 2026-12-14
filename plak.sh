@@ -757,6 +757,35 @@ print("true" if "billing:request" in scopes else "false")
 '
 }
 
+# Estado de los scopes de dominios: true si están domains:manage y
+# domains:read, partial si falta alguno, false si no hay ninguno, null si el
+# panel no reportó scopes.
+plak_connect_domains_granted() {
+    PLAK_SCOPES="${1:-}" python3 -c '
+import json, os
+raw = os.environ.get("PLAK_SCOPES", "")
+if not raw:
+    print("null")
+    raise SystemExit(0)
+try:
+    scopes = json.loads(raw)
+except Exception:
+    print("null")
+    raise SystemExit(0)
+if not isinstance(scopes, list):
+    print("null")
+    raise SystemExit(0)
+manage = "domains:manage" in scopes
+read = "domains:read" in scopes
+if manage and read:
+    print("true")
+elif manage or read:
+    print("partial")
+else:
+    print("false")
+'
+}
+
 # Texto seguro para mostrar scopes en humano; nunca incluye el token.
 plak_connect_scopes_text() {
     PLAK_SCOPES="${1:-}" python3 -c '
@@ -10441,7 +10470,7 @@ plak_validate_port() {
 plak_connect_help() {
     cat <<'HELP'
 Usage:
-  plak connect [--billing] [--panel URL] [--dev] [--no-open] [--wait SECS] [--poll SECS] [--json]
+  plak connect [--billing] [--domains] [--panel URL] [--dev] [--no-open] [--wait SECS] [--poll SECS] [--json]
   plak connect --manual [--panel URL] [--dev] [--token-stdin] [--json]
   plak connect status [--json]
   plak disconnect [--yes]
@@ -10456,6 +10485,11 @@ it in the panel with 1 click. No secrets to copy by hand.
                 pairing keeps the default user:read + ssh:authorize +
                 sandboxes:read/write scopes. If the panel does not grant
                 billing:request, connect a manual API key.
+  --domains     Request domains:manage + domains:read when pairing so this
+                device can connect Cloudflare accounts and list domains
+                ('plak panel domains ...'). The account owner must grant
+                them in the panel; DNS/TLS writes and registrar requests
+                need their own scopes and are not included here.
   --panel URL   Panel origin (default https://cloud.plak.io).
                 Use an explicit URL for staging/dev, e.g. http://127.0.0.1:8000.
   --dev         Shorthand for $PLAK_PANEL_DEV_URL (default http://127.0.0.1:8000).
@@ -10490,7 +10524,7 @@ plak_connect_status_cmd() {
     tmp=$(mktemp) || return 1
     if plak_connect_validate "$PLAK_SAVED_PANEL" "$PLAK_SAVED_TOKEN" "$cf_token" >"$tmp"; then
         user_json=$(cat "$tmp"); rm -f "$tmp"
-        local name email uid scopes_json billing_granted scopes_text scopes_out="null"
+        local name email uid scopes_json billing_granted domains_granted scopes_text scopes_out="null"
         name=$(plak_connect_json_get "$user_json" "data.name")
         email=$(plak_connect_json_get "$user_json" "data.email")
         uid=$(plak_connect_json_get "$user_json" "data.id")
@@ -10498,12 +10532,14 @@ plak_connect_status_cmd() {
         [ -n "$scopes_json" ] || scopes_json="${PLAK_SAVED_SCOPES_JSON:-}"
         [ -n "$scopes_json" ] && scopes_out="$scopes_json"
         billing_granted=$(plak_connect_billing_granted "$scopes_json")
+        domains_granted=$(plak_connect_domains_granted "$scopes_json")
         scopes_text=$(plak_connect_scopes_text "$scopes_json")
         if [ "$json" -eq 1 ]; then
-            printf '{"connected":true,"panel_url":%s,"user":{"id":%s,"name":%s,"email":%s},"scopes":%s,"billing_granted":%s}\n' \
+            printf '{"connected":true,"panel_url":%s,"user":{"id":%s,"name":%s,"email":%s},"scopes":%s,"billing_granted":%s,"domains_granted":%s}\n' \
                 "$(plak_json_string "$PLAK_SAVED_PANEL")" "${uid:-null}" \
                 "$(plak_json_string "$name")" "$(plak_json_string "$email")" \
-                "$scopes_out" "$billing_granted"
+                "$scopes_out" "$billing_granted" \
+                "$(case "$domains_granted" in true|false) printf '%s' "$domains_granted" ;; partial) printf '"partial"' ;; *) printf 'null' ;; esac)"
         else
             echo "Connected to $PLAK_SAVED_PANEL as ${name:-?} <${email:-?}>"
             [ -n "$scopes_text" ] && echo "Scopes: $scopes_text"
@@ -10511,6 +10547,12 @@ plak_connect_status_cmd() {
                 true) echo "Purchases: available (billing:request)." ;;
                 false) echo "Purchases: not available (missing billing:request)." ;;
                 *) echo "Purchases: unknown (panel did not report scopes)." ;;
+            esac
+            case "$domains_granted" in
+                true) echo "Domains: available (domains:manage + domains:read)." ;;
+                partial) echo "Domains: partial (needs domains:manage + domains:read in Perfil > API Keys)." ;;
+                false) echo "Domains: not available (missing domains:manage/domains:read)." ;;
+                *) echo "Domains: unknown (panel did not report scopes)." ;;
             esac
         fi
         return 0
@@ -10612,9 +10654,10 @@ plak_connect_manual() {
         return 1
     fi
     user_json=$(cat "$tmp"); rm -f "$tmp"
-    local scopes_json billing_granted scopes_out="null"
+    local scopes_json billing_granted domains_granted scopes_out="null"
     scopes_json=$(plak_connect_capabilities_json "$user_json")
     billing_granted=$(plak_connect_billing_granted "$scopes_json")
+    domains_granted=$(plak_connect_domains_granted "$scopes_json")
     [ -n "$scopes_json" ] && scopes_out="$scopes_json"
     if ! plak_connect_save "$panel" "$token" "$user_json"; then
         plak_ui_error "Validated, but the credential could not be stored."
@@ -10625,9 +10668,10 @@ plak_connect_manual() {
     name=$(plak_connect_json_get "$user_json" "data.name")
     email=$(plak_connect_json_get "$user_json" "data.email")
     if [ "$json" -eq 1 ]; then
-        printf '{"connected":true,"panel_url":%s,"user":{"name":%s,"email":%s},"scopes":%s,"billing_granted":%s}\n' \
+        printf '{"connected":true,"panel_url":%s,"user":{"name":%s,"email":%s},"scopes":%s,"billing_granted":%s,"domains_granted":%s}\n' \
             "$(plak_json_string "$panel")" "$(plak_json_string "$name")" "$(plak_json_string "$email")" \
-            "$scopes_out" "$billing_granted"
+            "$scopes_out" "$billing_granted" \
+            "$(case "$domains_granted" in true|false) printf '%s' "$domains_granted" ;; partial) printf '"partial"' ;; *) printf 'null' ;; esac)"
     else
         plak_ui_success "Connected to $panel as ${name:-?} <${email:-?}>"
         if [ "$billing_granted" = "false" ]; then
@@ -10637,7 +10681,7 @@ plak_connect_manual() {
 }
 
 plak_connect_device() {
-    local panel="" no_open=0 wait_secs="$PLAK_CONNECT_DEFAULT_WAIT" poll_secs="$PLAK_CONNECT_DEFAULT_POLL" json=0 billing=0
+    local panel="" no_open=0 wait_secs="$PLAK_CONNECT_DEFAULT_WAIT" poll_secs="$PLAK_CONNECT_DEFAULT_POLL" json=0 billing=0 domains=0
     local cf_token="${PLAK_CF_ACCESS_TOKEN:-}"
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -10647,6 +10691,7 @@ plak_connect_device() {
             --wait) wait_secs="$2"; shift 2 ;;
             --poll) poll_secs="$2"; shift 2 ;;
             --billing) billing=1; shift 1 ;;
+            --domains) domains=1; shift 1 ;;
             --json) json=1; shift 1 ;;
             --cf-access-token) cf_token="$2"; shift 2 ;;
             --token|--key) plak_ui_error "Refusing --token: use the device flow or --manual --token-stdin."; return 1 ;;
@@ -10664,11 +10709,16 @@ plak_connect_device() {
     fi
     local device_name="${HOSTNAME:-$(hostname 2>/dev/null || echo cli)}"
     local body pending approve_url code expires
-    body=$(PLAK_DEVICE="$device_name" PLAK_BILLING="$billing" python3 -c '
+    body=$(PLAK_DEVICE="$device_name" PLAK_BILLING="$billing" PLAK_DOMAINS="$domains" python3 -c '
 import json, os
 doc = {"device_name": os.environ["PLAK_DEVICE"][:100]}
+abilities = []
 if os.environ.get("PLAK_BILLING") == "1":
-    doc["abilities"] = ["billing:request"]
+    abilities.append("billing:request")
+if os.environ.get("PLAK_DOMAINS") == "1":
+    abilities.extend(["domains:manage", "domains:read"])
+if abilities:
+    doc["abilities"] = abilities
 print(json.dumps(doc))
 ')
     if ! plak_connect_http POST "$panel/api/v1/cli/pair" "$body" "" "$cf_token"; then
@@ -10767,13 +10817,15 @@ print(json.dumps(doc))
         plak_ui_error "Could not persist the connection."
         return 1
     fi
-    local name scopes_json="${PLAK_SAVED_SCOPES_JSON:-}" billing_granted scopes_out="null"
+    local name scopes_json="${PLAK_SAVED_SCOPES_JSON:-}" billing_granted domains_granted scopes_out="null"
     [ -n "$scopes_json" ] && scopes_out="$scopes_json"
     billing_granted=$(plak_connect_billing_granted "$scopes_json")
+    domains_granted=$(plak_connect_domains_granted "$scopes_json")
     name=$(plak_connect_json_get "$PLAK_SAVED_USER_JSON" "name")
     if [ "$json" -eq 1 ]; then
-        printf '{"connected":true,"panel_url":%s,"scopes":%s,"billing_granted":%s}\n' \
-            "$(plak_json_string "$panel")" "$scopes_out" "$billing_granted"
+        printf '{"connected":true,"panel_url":%s,"scopes":%s,"billing_granted":%s,"domains_granted":%s}\n' \
+            "$(plak_json_string "$panel")" "$scopes_out" "$billing_granted" \
+            "$(case "$domains_granted" in true|false) printf '%s' "$domains_granted" ;; partial) printf '"partial"' ;; *) printf 'null' ;; esac)"
     else
         plak_ui_success "Connected to $panel${name:+ as $name}."
         if [ "$billing" -eq 1 ]; then
@@ -10790,6 +10842,26 @@ FALLBACK
                     ;;
                 *)
                     echo "The panel did not report scopes. If 'plak panel buy-server' returns 403, connect a manual API key with billing:request."
+                    ;;
+            esac
+        fi
+        if [ "$domains" -eq 1 ]; then
+            case "$domains_granted" in
+                true)
+                    echo "domains:manage + domains:read granted: this connection can use 'plak panel domains ...'; provider authorization still happens in the browser."
+                    ;;
+                partial)
+                    echo "This connection has only part of the domains scopes (needs domains:manage + domains:read)."
+                    ;;
+                false)
+                    echo "This connection cannot manage domains: the panel did not grant domains:manage/domains:read."
+                    cat <<'FALLBACK'
+Create an API key with domains:manage and domains:read in Perfil > API Keys and run:
+  printf '%s\n' "$PLAK_API_KEY" | plak connect --manual --token-stdin
+FALLBACK
+                    ;;
+                *)
+                    echo "The panel did not report scopes. If 'plak panel domains' returns 403, connect a manual API key with domains:manage + domains:read."
                     ;;
             esac
         fi
@@ -12130,6 +12202,9 @@ Usage:
   plak panel site <id|domain> [--account ID] [--json] [--panel URL] [--dev]
   plak panel servers [--account ID] [--page N] [--per-page N] [--all] [--json] [--panel URL] [--dev]
   plak panel server <id|name> [--account ID] [--json] [--panel URL] [--dev]
+  plak panel domains connect|connections|authorization|zones|list|show|add [...] [--account ID] [--json]
+    Provider connections, zones and claimed domains (CLI-60). Details:
+    plak panel domains help
   plak panel providers [--account ID] [--json]
   plak panel offers [--account ID] [--provider NAME] [--family KEY] [--region ID|NAME] [--json]
   plak panel buy-server --offer ID --region ID --name N [--account ID] [--os OS] [--database DB] [--php V] [--wait SECS] [--poll SECS] [--json] [--new]
@@ -12140,6 +12215,11 @@ Usage:
   plak panel restart-server <id|name> [--account ID] [--yes] [--json]
   plak panel create-site --domain D --server <id|name> [--account ID] [--json]
   plak panel delete-site <id|domain> [--account ID] [--yes] [--json]
+  plak panel rename-site <site> --domain NEW [--account ID] [--json]
+  plak panel dns-publication|dns-publication-retry|dns-publication-confirm|dns-publication-remove-previous <site> [--account ID] [--json]
+  plak panel site-https|site-https-issue|site-https-operation <site> [...] [--account ID] [--json]
+    Origin-certificate diagnosis and issuance (CLI-62); zone TLS settings
+    live under 'plak panel domains tls'.
   WordPress reads/writes (sites:write for mutations):
   plak panel wp-overview|wp-themes|wp-plugins <site> [--account ID] [--refresh] [--json]
   plak panel wp-theme-activate|wp-theme-update|wp-theme-install|wp-theme-delete <site> <slug...> [--account ID] [--json]
@@ -12177,6 +12257,14 @@ blind retry. idempotency records are separate for each --account.
 buy-server accepts --os, --database and --php (defaults: ubuntu-24-04-lts,
 mysql, 8.4); the runtime configuration is part of the local fingerprint.
 Legacy create-server may answer purchase_required and points to the new flow.
+
+Panel domains (CLI-60): 'plak panel domains ...' connects provider
+accounts in the browser (owner + domains:manage), lists connections and
+zones, and claims domains into the selected account (domains:read to
+list/show, with delegated visibility for members). Domain routes only
+exist under /api/v1/accounts/{id}: without --account the personal
+organization from 'plak panel accounts' is resolved; connections are
+selected by numeric id, never by a similar alias name.
 
   --account ID              Use /api/v1/accounts/{id} for commands that have
                             a shared equivalent. Personal remains the default.
@@ -12280,6 +12368,25 @@ plak_panel_get() {
                         else
                             plak_ui_error "Token lacks the billing:request scope. Grant it in the panel (Perfil > API Keys, tick billing:request). It can request a purchase and check its status; it cannot approve or pay."
                         fi
+                        ;;
+                    */domain-connections*|*/domains*)
+                        case "$url" in
+                            */registrar/*)
+                                plak_ui_error "Registrar reads need the domains:read token scope, the domainRequests.create grant, and the registrar.read capability on that connection in $(plak_panel_account_text). The CLI did not retry another account or connection."
+                                ;;
+                            */tls)
+                                plak_ui_error "Reading zone TLS settings needs the domains:read token scope plus the tls.view grant in $(plak_panel_account_text). The CLI did not retry another account; ask the owner to review your access."
+                                ;;
+                            */dns/records*)
+                                plak_ui_error "Reading DNS records needs the domains:read token scope plus the dns.view grant in $(plak_panel_account_text). The CLI did not retry another account; ask the owner to review your access."
+                                ;;
+                            */domain-connections*)
+                                plak_ui_error "Provider connections need the account owner and the domains:manage token scope in $(plak_panel_account_text). The CLI did not retry another account; pair with 'plak connect --domains' or grant it in Perfil > API Keys."
+                                ;;
+                            *)
+                                plak_ui_error "Reading domains needs the domains:read token scope plus the domains.view grant in $(plak_panel_account_text). The CLI did not retry another account; ask the owner to review your access."
+                                ;;
+                        esac
                         ;;
                     *"/accounts/"*)
                         plak_ui_error "Access to this account or operation was not granted. The CLI did not retry the personal workspace; ask the organization owner to review your access."
@@ -12524,7 +12631,7 @@ plak_panel() {
     local action="${1:-help}"
     [ "$#" -gt 0 ] && shift
     case "$action" in
-        providers|offers|buy-server|purchase-request|purchase|purchases|purchase-requests|create-server|delete-server|restart-server|create-site|delete-site)
+        providers|offers|buy-server|purchase-request|purchase|purchases|purchase-requests|create-server|delete-server|restart-server|create-site|delete-site|rename-site|dns-publication|dns-publication-retry|dns-publication-confirm|dns-publication-remove-previous)
             case "${1:-}" in
                 help|--help|-h) plak_panel_write_help; return 0 ;;
             esac
@@ -12555,6 +12662,9 @@ plak_panel() {
             local sel="$1"; shift
             plak_panel_require_connection "$@" || return 1
             plak_panel_show servers "$sel" "$@"
+            ;;
+        domains)
+            plak_panel_domains "$@"
             ;;
         link)
             plak_panel_require_connection "$@" || return 1
@@ -12606,6 +12716,14 @@ plak_panel() {
             plak_panel_require_connection "$@" || return 1
             plak_panel_delete_site "$@"
             ;;
+        rename-site)
+            plak_panel_require_connection "$@" || return 1
+            plak_panel_rename_site "$@"
+            ;;
+        dns-publication|dns-publication-retry|dns-publication-confirm|dns-publication-remove-previous)
+            plak_panel_require_connection "$@" || return 1
+            plak_panel_dns_publication_cmd "$action" "$@"
+            ;;
         wp-overview|wp-themes|wp-plugins|wp-complete-install|wp-mark-installed|wp-install-wpcli|wp-xmlrpc|wp-theme-activate|wp-theme-update|wp-theme-install|wp-theme-delete|wp-plugin-activate|wp-plugin-deactivate|wp-plugin-update|wp-plugin-install|wp-plugin-delete|wp-search-replace|wp-cli|wp-set-php|wp-set-robots)
             plak_panel_require_connection "$@" || return 1
             plak_panel_wp "$action" "$@"
@@ -12614,7 +12732,7 @@ plak_panel() {
             plak_panel_require_connection "$@" || return 1
             plak_panel_server "$action" "$@"
             ;;
-        db-list|db-add|db-del|cron-list|cron-add|cron-del|cert-list|cert-add|cert-del|redirect-list|redirect-add|redirect-del|alias-list|alias-add|alias-del|dns-list|dns-add|dns-update|dns-del|authuser-list|authuser-add|authuser-del|cache-info|cache-enable|cache-disable|cache-flush|cache-opcache-refresh|app-info|app-install|app-uninstall)
+        db-list|db-add|db-del|cron-list|cron-add|cron-del|cert-list|cert-add|cert-del|redirect-list|redirect-add|redirect-del|alias-list|alias-add|alias-del|dns-list|dns-add|dns-update|dns-del|authuser-list|authuser-add|authuser-del|cache-info|cache-enable|cache-disable|cache-flush|cache-opcache-refresh|app-info|app-install|app-uninstall|site-https|site-https-issue|site-https-operation)
             plak_panel_require_connection "$@" || return 1
             plak_panel_infra "$action" "$@"
             ;;
@@ -12626,6 +12744,2866 @@ plak_panel() {
             plak_panel_help
             return 1
             ;;
+    esac
+}
+
+# Source: commands/panel-domains
+# plak panel domains — provider connections, zones and domain inventory
+# (CLI-60, Dominios V1 F1).
+#
+# The panel owns every provider credential: this CLI never asks for a
+# Cloudflare API key or OAuth token, it only starts the browser
+# authorization in the panel, tracks it, lists the connected accounts
+# (domain connections), lists zones and claims domains into one Plak
+# account. All domain routes live under /api/v1/accounts/{id}; --account
+# selects the Plak account explicitly, and without it the personal
+# organization (personal:true from `plak panel accounts`) is resolved.
+# A 403/404 stops the command: nothing is retried against another account.
+
+plak_panel_domains_help() {
+    cat <<'HELP'
+Usage:
+  plak panel domains connect [--capability CAP]... [--no-open] [--wait SECS] [--poll SECS] [--json]
+  plak panel domains connections [--json]
+  plak panel domains authorization <id> [--wait SECS] [--poll SECS] [--json]
+  plak panel domains zones --connection ID [--json]
+  plak panel domains list [--connection ID] [--page N] [--per-page N] [--all] [--json]
+  plak panel domains show <id|domain> [--json]
+  plak panel domains add --connection ID (--zone ZONE_ID | --name DOMAIN) [--json]
+  plak panel domains dns list <domain> [--type T] [--name N] [--content C] [--page N] [--per-page N] [--all] [--json]
+  plak panel domains dns add <domain> --type T [--name N] [--content C] [--ttl N] [--proxy|--no-proxy]
+                               [--priority N] [--weight N] [--port N] [--target H] [--data JSON] [--json]
+  plak panel domains dns update <domain> <record-id> [fields...] [--expected-json JSON|--expected-file FILE] [--json]
+  plak panel domains dns del <domain> <record-id> [--yes] [--expected-json JSON|--expected-file FILE] [--json]
+  plak panel domains tls <domain> [--json]
+  plak panel domains tls-update <domain> [--mode off|flexible|full|strict] [--min-tls 1.0|1.1|1.2|1.3]
+                                [--tls13 on|off] [--yes] [--json]
+  plak panel domains registrar search --connection ID --q TERM [--limit N] [--json]
+  plak panel domains registrar check --connection ID --name DOMAIN [--name DOMAIN...] [--json]
+  plak panel domains registrar quote --connection ID --domain DOMAIN [--period N] [--json]
+  plak panel domains requests [--status S] [--connection ID] [--json]
+  plak panel domains request <uuid> [--wait SECS] [--poll SECS] [--json]
+  plak panel domains request-create --connection ID --domain DOMAIN [--period N] [--auto-renew]
+                                [--idempotency-key KEY] [--new] [--wait SECS] [--poll SECS] [--json]
+  plak panel domains request-withdraw <uuid> [--yes] [--json]
+
+Connect a provider account (Cloudflare) to this Plak account in the
+browser, inspect the connected accounts, list their zones and claim
+domains into the account. Provider tokens never reach this machine: the
+panel starts the OAuth flow, keeps the tokens and answers authorize_url.
+
+  --account ID       Plak account whose domains these are (from
+                     'plak panel accounts'). Without it, the personal
+                     organization is resolved from that same list.
+  --connection ID    Domain connection id (numeric, from
+                     'plak panel domains connections'). Similar provider
+                     aliases are never matched by name: only the id
+                     selects a connection.
+  --capability CAP   Provider capability requested at connect time,
+                     repeatable or comma-separated. Allowed: dns.read,
+                     dns.write, tls.read, tls.write, registrar.read,
+                     registrar.write. Default (panel): dns.read,
+                     dns.write, tls.read, tls.write.
+  --no-open          Print the authorization URL without opening a browser.
+  --wait SECS        Seconds to poll the authorization (default 600 for
+                     connect, 0 = single check for authorization).
+  --poll SECS        Poll interval in seconds (default 10).
+  --zone ZONE_ID     Provider zone id from 'plak panel domains zones'.
+  --name DOMAIN      Claim the zone with this exact domain name instead.
+  --page/--per-page  Pagination (per-page 1-100, default 25); --all walks
+                     every page.
+  --json             Machine-readable output (never includes secrets).
+  --panel URL/--dev  Refused for another origin; reconnect first.
+
+Owner and scopes: connect, connections, authorization, zones and add are
+owner-only and need the domains:manage token scope. list and show need
+domains:read plus the domains.view grant; a member sees only delegated
+domains and may have no sites at all. Request both scopes when pairing
+with 'plak connect --domains' (or via Perfil > API Keys).
+
+DNS records (domains dns ...): reading needs domains:read + dns.view;
+writes need domains:dns-write plus the matching dns.create/dns.update/
+dns.delete grant, and the connection must hold the dns.write provider
+capability. Supported types: A, AAAA, CNAME, MX, TXT, SRV, CAA.
+--proxy only applies to A/AAAA/CNAME and forces automatic TTL.
+update/del first re-read the record and refuse read-only records
+(provider-managed or unsupported type) before writing. Pass
+--expected-json/--expected-file with a record snapshot from
+'dns list --json' to fail on concurrent edits (409 shows the current
+record). A write the panel cannot confirm is reported as uncertain:
+re-read with 'dns list' before retrying, never blind-repeat.
+
+Site DNS publication (create-site, rename-site, delete-site and the
+plak panel dns-publication* commands) is tracked separately: see
+'plak panel dns-publication help'.
+
+Zone TLS (domains tls / tls-update): reading needs domains:read +
+tls.view; writes need domains:tls-write plus tls.edge (visitor
+settings: min TLS version, TLS 1.3) or tls.origin (origin mode:
+off/flexible/full/strict) grants separately, and tls.write capability
+on the connection. Settings a plan does not offer are refused before
+any write. tls-update shows the current value of each change and its
+zone-wide impact, and confirms before patching.
+
+Site HTTPS (origin certificates, plak panel site-https*): see
+'plak panel site-https help'.
+
+Registrar (domains registrar */requests/request*): search, check and
+quote are read-only and never register anything. Creating a request
+never charges: it records one purchase request for the selected payer
+connection (--connection is always explicit, never guessed) and the
+account owner approves and pays in the browser. Members may receive
+only a receipt (no detail_url); the panel decides from the presenter.
+Creation is idempotent: a local record keeps the same idempotency key
+across retries per panel/user/account/connection/domain/period, so a
+lost response resumes the same request instead of creating another.
+--yes only confirms a withdrawal; it never approves or buys.
+
+Examples:
+  plak panel domains connect
+  plak panel domains connect --capability dns.read --capability dns.write --no-open --wait 0
+  plak panel domains connections
+  plak panel domains zones --connection 501
+  plak panel domains list --all
+  plak panel domains list --connection 501 --json
+  plak panel domains show alpha.example
+  plak panel domains add --connection 501 --zone 9f2c...
+  plak panel domains add --connection 501 --name beta.example --account 7
+  plak panel domains dns list alpha.example --type MX
+  plak panel domains dns add alpha.example --type A --name tienda --content 203.0.113.24 --ttl 300
+  plak panel domains dns add alpha.example --type MX --name @ --content mail.alpha.example --priority 20
+  plak panel domains dns add alpha.example --type SRV --name _sip._tcp --weight 5 --port 5060 --target sip.alpha.example
+  plak panel domains dns update alpha.example rec-a --content 203.0.113.25 --expected-file record.json
+  plak panel domains dns del alpha.example rec-a --yes
+HELP
+}
+
+plak_panel_domains_dns_help() {
+    cat <<'HELP'
+Usage:
+  plak panel domains dns list <domain> [--type T] [--name N] [--content C] [--page N] [--per-page N] [--all] [--json]
+  plak panel domains dns add <domain> --type T [--name N] [--content C] [--ttl N] [--proxy|--no-proxy]
+                               [--priority N] [--weight N] [--port N] [--target H] [--data JSON] [--json]
+  plak panel domains dns update <domain> <record-id> [fields...] [--expected-json JSON|--expected-file FILE] [--json]
+  plak panel domains dns del <domain> <record-id> [--yes] [--expected-json JSON|--expected-file FILE] [--json]
+
+<domain> is the numeric domain id or the exact domain name in the
+selected account (--account as for every domains command). Records are
+addressed by their provider record id (from 'dns list').
+
+Fields: --type A|AAAA|CAA|CNAME|MX|SRV|TXT, --name relative or zone
+name (default @), --content value, --ttl 1 (automatic) or 60..86400,
+--proxy/--no-proxy (A/AAAA/CNAME only), --priority (MX/SRV),
+--weight/--port/--target (SRV structured form), --data JSON object
+(CAA: {"flags":0,"tag":"issue","value":"letsencrypt.org"}; SRV also
+accepts the structured flags). update sends only the fields given.
+
+Concurrency: pass --expected-json or --expected-file (a record object
+from 'dns list --json') so the panel rejects the write with 409 when
+the record changed since you read it; the current record is shown.
+update/del re-read the record first and refuse read-only records
+without writing. Uncertain writes (timeout/502 after sending) are
+reported as such: re-read with 'dns list' before retrying.
+
+Scopes: list needs domains:read + dns.view; writes need
+domains:dns-write token scope + dns.create/dns.update/dns.delete grant
++ dns.write capability on the connection. --json passes the panel
+envelope through (list: data + meta).
+HELP
+}
+
+# Domain routes only exist below /api/v1/accounts/{id}. With --account the
+# shared helpers already map there; without it, resolve the personal
+# organization id from GET /api/v1/accounts (server-flagged personal:true,
+# never a name). A failure here never falls back to another account.
+plak_panel_domains_require_account() {
+    if plak_panel_has_account; then
+        return 0
+    fi
+    if ! plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/accounts"; then
+        case "${PLAK_HTTP_STATUS:-}" in
+            401|403)
+                plak_ui_error "Domain commands need an account id. Pass --account ID (from 'plak panel accounts' or the panel), or use a token with user:read so the personal account can be resolved."
+                ;;
+        esac
+        return 1
+    fi
+    local id
+    id=$(printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin).get("data", [])
+except Exception:
+    raise SystemExit(0)
+for item in items if isinstance(items, list) else []:
+    if isinstance(item, dict) and item.get("personal") is True and str(item.get("id", "")).isdigit():
+        print(item["id"])
+        break
+' 2>/dev/null)
+    if [ -z "$id" ]; then
+        plak_ui_error "Could not resolve the personal account for domains. Pass --account ID explicitly (see 'plak panel accounts')."
+        return 1
+    fi
+    PLAK_PANEL_ACCOUNT_ID="$id"
+}
+
+plak_panel_domains_connection_id() {
+    case "${1:-}" in
+        ''|*[!0-9]*|0)
+            plak_ui_error "Invalid --connection '${1:-}': use the numeric connection id from 'plak panel domains connections', never an alias name."
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$1"
+}
+
+# Render the domains inventory (paginator envelope or bare list on stdin).
+plak_panel_domains_render_list() {
+    python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("(invalid domains response)")
+    raise SystemExit(0)
+items = doc.get("data", doc) if isinstance(doc, dict) else doc
+if not isinstance(items, list) or not items:
+    print("(none)")
+    raise SystemExit(0)
+print("%-6s %-32s %-18s %-12s %-20s %s" % ("ID", "NAME", "STATUS", "ZONE", "CONNECTION", "SOURCE"))
+for d in items:
+    if not isinstance(d, dict):
+        continue
+    conn = d.get("connection_name")
+    if not conn:
+        conn = "#%s" % d.get("connection_id") if d.get("connection_id") is not None else "-"
+    print("%-6s %-32s %-18s %-12s %-20s %s" % (
+        d.get("id", "?"), str(d.get("name") or "")[:32], d.get("status") or "?",
+        d.get("zone_status") or "-", str(conn)[:20], d.get("source") or "-",
+    ))
+'
+}
+
+plak_panel_domains_render_detail() {
+    python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("(invalid domain response)")
+    raise SystemExit(0)
+d = doc.get("data", doc) if isinstance(doc, dict) else {}
+if not isinstance(d, dict):
+    d = {}
+conn = d.get("connection_name")
+conn_text = ("%s (#%s)" % (conn, d.get("connection_id"))) if conn else (
+    "#%s" % d.get("connection_id") if d.get("connection_id") is not None else "-")
+ns = d.get("nameservers") if isinstance(d.get("nameservers"), list) else []
+print("Domain #%s %s" % (d.get("id", "?"), d.get("name") or "?"))
+print("  Status:     %s" % (d.get("status") or "?"))
+print("  Zone:       %s" % (d.get("zone_status") or "-"))
+print("  Provider:   %s (%s)" % (d.get("provider") or "-", d.get("provider_zone_id") or "-"))
+print("  Connection: %s" % conn_text)
+print("  Nameservers: %s" % (", ".join(str(x) for x in ns) if ns else "-"))
+print("  Proxy new sites: %s" % ("yes" if d.get("proxy_new_sites") else "no"))
+print("  Source:     %s" % (d.get("source") or "-"))
+if d.get("last_verified_at"):
+    print("  Last verified: %s" % d.get("last_verified_at"))
+'
+}
+
+plak_panel_domains_capability_ok() {
+    case "$1" in
+        dns.read|dns.write|tls.read|tls.write|registrar.read|registrar.write) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Emit one authorization object (human or --json). Env inputs:
+# PLAK_DOM_AUTH_ID, _STATUS, _URL, _EXPIRES, _COUNT, _IDS (JSON array),
+# _TIMED_OUT, _INTERRUPTED, _UNKNOWN, _JSON. Account id is appended when
+# PLAK_PANEL_ACCOUNT_ID is set so the resume command is reproducible.
+plak_panel_domains_authorization_emit() {
+    local resume="plak panel domains authorization $PLAK_DOM_AUTH_ID"
+    if plak_panel_has_account; then
+        resume="$resume --account $PLAK_PANEL_ACCOUNT_ID"
+    fi
+    if [ "${PLAK_DOM_JSON:-0}" = "1" ]; then
+        PLAK_RESUME="$resume" PLAK_DOM_AUTH_ID="${PLAK_DOM_AUTH_ID:-}" \
+        PLAK_DOM_AUTH_STATUS="${PLAK_DOM_AUTH_STATUS:-}" PLAK_DOM_AUTH_URL="${PLAK_DOM_AUTH_URL:-}" \
+        PLAK_DOM_AUTH_EXPIRES="${PLAK_DOM_AUTH_EXPIRES:-}" PLAK_DOM_AUTH_COUNT="${PLAK_DOM_AUTH_COUNT:-0}" \
+        PLAK_DOM_AUTH_IDS="${PLAK_DOM_AUTH_IDS:-[]}" PLAK_DOM_TIMED_OUT="${PLAK_DOM_TIMED_OUT:-0}" \
+        PLAK_DOM_INTERRUPTED="${PLAK_DOM_INTERRUPTED:-0}" PLAK_DOM_UNKNOWN="${PLAK_DOM_UNKNOWN:-0}" \
+        PLAK_PANEL_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}" python3 -c '
+import json, os
+def nz(name):
+    value = os.environ.get(name, "")
+    return value if value else None
+try:
+    ids = json.loads(os.environ.get("PLAK_DOM_AUTH_IDS", "[]"))
+    if not isinstance(ids, list):
+        ids = []
+except Exception:
+    ids = []
+out = {
+    "authorization_id": int(os.environ["PLAK_DOM_AUTH_ID"]),
+    "status": os.environ.get("PLAK_DOM_AUTH_STATUS") or "unknown",
+    "authorize_url": nz("PLAK_DOM_AUTH_URL"),
+    "expires_at": nz("PLAK_DOM_AUTH_EXPIRES"),
+    "connection_count": int(os.environ.get("PLAK_DOM_AUTH_COUNT") or 0),
+    "connection_ids": ids,
+}
+if os.environ.get("PLAK_PANEL_ACCOUNT_ID"):
+    out["account_id"] = int(os.environ["PLAK_PANEL_ACCOUNT_ID"])
+if os.environ.get("PLAK_DOM_TIMED_OUT") == "1":
+    out["timed_out"] = True
+if os.environ.get("PLAK_DOM_INTERRUPTED") == "1":
+    out["interrupted"] = True
+if os.environ.get("PLAK_DOM_UNKNOWN") == "1":
+    out["unknown_status"] = True
+if out.get("timed_out") or out.get("interrupted"):
+    out["resume_command"] = os.environ.get("PLAK_RESUME", "")
+print(json.dumps(out, sort_keys=True))
+'
+        return 0
+    fi
+    echo "Authorization #$PLAK_DOM_AUTH_ID: ${PLAK_DOM_AUTH_STATUS:-unknown}"
+    [ -n "${PLAK_DOM_AUTH_EXPIRES:-}" ] && echo "Expires: $PLAK_DOM_AUTH_EXPIRES"
+    if [ -n "${PLAK_DOM_AUTH_URL:-}" ] && [ "${PLAK_DOM_AUTH_STATUS:-}" != "completed" ]; then
+        echo "Authorize in the browser:"
+        echo "  $PLAK_DOM_AUTH_URL"
+    fi
+    case "${PLAK_DOM_AUTH_STATUS:-}" in
+        completed)
+            echo "Provider account(s) connected: ${PLAK_DOM_AUTH_COUNT:-0}. See 'plak panel domains connections$(plak_panel_has_account && printf -- --account\ %s "$PLAK_PANEL_ACCOUNT_ID")'."
+            ;;
+        pending|processing)
+            if [ "${PLAK_DOM_TIMED_OUT:-0}" = "1" ]; then
+                echo "Still waiting after the timeout. Resume with '$resume'; the authorization expires at ${PLAK_DOM_AUTH_EXPIRES:-?}."
+            elif [ "${PLAK_DOM_INTERRUPTED:-0}" = "1" ]; then
+                echo "Polling stopped after repeated panel errors. Resume with '$resume'."
+            else
+                echo "Check again with '$resume'."
+            fi
+            ;;
+        failed)
+            echo "Authorization failed in the panel. Start a new one with 'plak panel domains connect'."
+            ;;
+        expired)
+            echo "Authorization expired. Start a new one with 'plak panel domains connect'."
+            ;;
+        *)
+            if [ "${PLAK_DOM_UNKNOWN:-0}" = "1" ]; then
+                echo "Unknown authorization status; check the panel instead of retrying blindly."
+            fi
+            ;;
+    esac
+}
+
+# Poll authorizations/{id} until terminal state, timeout or hard error.
+# Args: id wait poll json url expires. Returns 0 completed, 1 failed or
+# definitive error, 3 timeout/unknown status.
+plak_panel_domains_poll_authorization() {
+    local id="$1" wait_secs="$2" poll_secs="$3" json="$4"
+    PLAK_DOM_AUTH_ID="$id"
+    PLAK_DOM_AUTH_URL="${5:-}"
+    PLAK_DOM_AUTH_EXPIRES="${6:-}"
+    PLAK_DOM_JSON="$json"
+    PLAK_DOM_AUTH_STATUS="pending"
+    PLAK_DOM_AUTH_COUNT=0
+    PLAK_DOM_AUTH_IDS="[]"
+    PLAK_DOM_TIMED_OUT=0
+    PLAK_DOM_INTERRUPTED=0
+    PLAK_DOM_UNKNOWN=0
+    local elapsed=0 failures=0 delay=0 remaining=0 progress=0
+    while :; do
+        if ! plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domain-connections/authorizations/$id"; then
+            if [ "${PLAK_PANEL_RETRYABLE:-0}" != "1" ]; then
+                return 1
+            fi
+            failures=$((failures + 1))
+            if [ "$failures" -ge 3 ]; then
+                PLAK_DOM_INTERRUPTED=1
+                [ "$progress" = "1" ] && echo ""
+                plak_panel_domains_authorization_emit
+                return 1
+            fi
+            [ "$json" = "0" ] && echo "Transient panel error; retrying ($failures/3)..." >&2
+            delay=$((poll_secs * failures))
+            [ "$delay" -ge 1 ] || delay=1
+            remaining=$((wait_secs - elapsed))
+            if [ "$remaining" -le 0 ]; then
+                PLAK_DOM_TIMED_OUT=1
+                plak_panel_domains_authorization_emit
+                return 3
+            fi
+            [ "$delay" -gt "$remaining" ] && delay="$remaining"
+            sleep "$delay"
+            elapsed=$((elapsed + delay))
+            continue
+        fi
+        failures=0
+        PLAK_DOM_AUTH_STATUS=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.status")
+        [ -n "$PLAK_DOM_AUTH_STATUS" ] || PLAK_DOM_AUTH_STATUS="pending"
+        PLAK_DOM_AUTH_COUNT=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.connection_count")
+        PLAK_DOM_AUTH_IDS=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.connection_ids")
+        [ -n "$PLAK_DOM_AUTH_IDS" ] || PLAK_DOM_AUTH_IDS="[]"
+        local expires_now
+        expires_now=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.expires_at")
+        [ -n "$expires_now" ] && PLAK_DOM_AUTH_EXPIRES="$expires_now"
+        case "$PLAK_DOM_AUTH_STATUS" in
+            completed)
+                [ "$progress" = "1" ] && echo ""
+                plak_panel_domains_authorization_emit
+                return 0
+                ;;
+            failed|expired)
+                [ "$progress" = "1" ] && echo ""
+                plak_panel_domains_authorization_emit
+                return 1
+                ;;
+            pending|processing)
+                ;;
+            *)
+                PLAK_DOM_UNKNOWN=1
+                [ "$progress" = "1" ] && echo ""
+                plak_panel_domains_authorization_emit
+                return 3
+                ;;
+        esac
+        if [ "$elapsed" -ge "$wait_secs" ]; then
+            PLAK_DOM_TIMED_OUT=1
+            [ "$progress" = "1" ] && echo ""
+            plak_panel_domains_authorization_emit
+            return 3
+        fi
+        if [ "$json" = "0" ] && [ -t 1 ]; then
+            printf '\rWaiting for provider authorization... %ss / %ss (status: %s)' "$elapsed" "$wait_secs" "$PLAK_DOM_AUTH_STATUS"
+            progress=1
+        fi
+        sleep "$poll_secs"
+        elapsed=$((elapsed + poll_secs))
+    done
+}
+
+plak_panel_domains_connect() {
+    local no_open=0 wait_secs=600 poll_secs=10 json=0
+    local capabilities="" cap count
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --capability)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --capability."; return 1; }
+                capabilities="${capabilities:+$capabilities,}$2"; shift 2 ;;
+            --capability=*) capabilities="${capabilities:+$capabilities,}${1#*=}"; shift 1 ;;
+            --capabilities)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --capabilities."; return 1; }
+                capabilities="${capabilities:+$capabilities,}$2"; shift 2 ;;
+            --capabilities=*) capabilities="${capabilities:+$capabilities,}${1#*=}"; shift 1 ;;
+            --no-open) no_open=1; shift 1 ;;
+            --wait) wait_secs="$2"; shift 2 ;;
+            --poll) poll_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    local cap_list=""
+    if [ -n "$capabilities" ]; then
+        local IFS=','
+        for cap in $capabilities; do
+            cap="${cap#"${cap%%[![:space:]]*}"}"
+            cap="${cap%"${cap##*[![:space:]]}"}"
+            [ -n "$cap" ] || continue
+            plak_panel_domains_capability_ok "$cap" || {
+                plak_ui_error "Unknown --capability '$cap'. Allowed: dns.read, dns.write, tls.read, tls.write, registrar.read, registrar.write."
+                return 1
+            }
+            cap_list="${cap_list:+$cap_list }$cap"
+        done
+        unset IFS
+    fi
+    local body
+    body=$(PLAK_CAPS="$cap_list" python3 -c '
+import json, os
+caps = os.environ.get("PLAK_CAPS", "").split()
+doc = {"capabilities": caps} if caps else {}
+print(json.dumps(doc))
+')
+    if ! plak_panel_write_call POST "/api/v1/domain-connections/authorizations" "$body"; then
+        return 1
+    fi
+    local id url expires
+    id=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.id")
+    url=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.authorize_url")
+    expires=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.expires_at")
+    case "$id" in ''|*[!0-9]*) plak_ui_error "Invalid authorization response from the panel."; return 1 ;; esac
+    [ -n "$url" ] || { plak_ui_error "The panel did not return an authorization URL. Nothing was opened."; return 1; }
+
+    PLAK_DOM_AUTH_ID="$id"
+    PLAK_DOM_AUTH_URL="$url"
+    PLAK_DOM_AUTH_EXPIRES="$expires"
+    PLAK_DOM_AUTH_STATUS="pending"
+    PLAK_DOM_AUTH_COUNT=0
+    PLAK_DOM_AUTH_IDS="[]"
+    PLAK_DOM_TIMED_OUT=0
+    PLAK_DOM_INTERRUPTED=0
+    PLAK_DOM_UNKNOWN=0
+    PLAK_DOM_JSON="$json"
+
+    if [ "$wait_secs" -eq 0 ]; then
+        if [ "$json" -eq 0 ]; then
+            echo "Authorize the provider connection in your browser (account owner only):"
+            echo "  $url"
+            [ -n "$expires" ] && echo "Authorization #$id expires at $expires."
+            if [ "$no_open" -eq 0 ] && plak_connect_can_open_browser; then
+                plak_connect_open_url "$url" || echo "Could not open a browser; use the link above."
+            fi
+        fi
+        plak_panel_domains_authorization_emit
+        return 0
+    fi
+
+    if [ "$json" -eq 0 ]; then
+        echo "Authorize the provider connection in your browser (account owner only):"
+        echo "  $url"
+        [ -n "$expires" ] && echo "Authorization #$id expires at $expires."
+        if [ "$no_open" -eq 0 ] && plak_connect_can_open_browser; then
+            plak_connect_open_url "$url" || echo "Could not open a browser; use the link above."
+        elif plak_connect_is_wsl || [ ! -t 1 ]; then
+            echo "(No browser here — open the link above manually.)"
+        fi
+    fi
+    plak_panel_domains_poll_authorization "$id" "$wait_secs" "$poll_secs" "$json" "$url" "$expires"
+}
+
+plak_panel_domains_authorization() {
+    local id="" wait_secs=0 poll_secs=10 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --wait) wait_secs="$2"; shift 2 ;;
+            --poll) poll_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ -z "$id" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                id="$1"; shift 1 ;;
+        esac
+    done
+    case "$id" in ''|*[!0-9]*|0) plak_ui_error "Usage: plak panel domains authorization <id> [--json]"; return 1 ;; esac
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    if [ "$wait_secs" -gt 0 ]; then
+        plak_panel_domains_poll_authorization "$id" "$wait_secs" "$poll_secs" "$json" "" ""
+        return $?
+    fi
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domain-connections/authorizations/$id" || return 1
+    PLAK_DOM_AUTH_ID="$id"
+    PLAK_DOM_AUTH_STATUS=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.status")
+    PLAK_DOM_AUTH_COUNT=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.connection_count")
+    PLAK_DOM_AUTH_IDS=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.connection_ids")
+    PLAK_DOM_AUTH_EXPIRES=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.expires_at")
+    PLAK_DOM_AUTH_URL=""
+    PLAK_DOM_TIMED_OUT=0; PLAK_DOM_INTERRUPTED=0; PLAK_DOM_UNKNOWN=0
+    PLAK_DOM_JSON="$json"
+    [ -n "$PLAK_DOM_AUTH_IDS" ] || PLAK_DOM_AUTH_IDS="[]"
+    case "$PLAK_DOM_AUTH_STATUS" in
+        completed) plak_panel_domains_authorization_emit; return 0 ;;
+        pending|processing) plak_panel_domains_authorization_emit; return 0 ;;
+        failed|expired) plak_panel_domains_authorization_emit; return 1 ;;
+        *) PLAK_DOM_UNKNOWN=1; plak_panel_domains_authorization_emit; return 3 ;;
+    esac
+}
+
+plak_panel_domains_connections() {
+    local json=0
+    for a in "$@"; do
+        case "$a" in
+            --json) json=1 ;;
+            --panel|--dev) ;;
+            *) plak_ui_error "Unknown flag: $a"; return 1 ;;
+        esac
+    done
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domain-connections" || return 1
+    if [ "$json" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin).get("data", [])
+except Exception:
+    print("(invalid connections response)")
+    raise SystemExit(0)
+if not isinstance(items, list) or not items:
+    print("No provider connections yet. Run \x27plak panel domains connect\x27.")
+    raise SystemExit(0)
+print("%-6s %-28s %-12s %-12s %-40s %s" % ("ID", "NAME", "PROVIDER", "STATUS", "CAPABILITIES", "LAST VERIFIED"))
+for c in items:
+    if not isinstance(c, dict):
+        continue
+    caps = c.get("capabilities") if isinstance(c.get("capabilities"), list) else []
+    print("%-6s %-28s %-12s %-12s %-40s %s" % (
+        c.get("id", "?"), str(c.get("name") or "")[:28], c.get("provider") or "-",
+        c.get("status") or "?", ", ".join(str(x) for x in caps)[:40],
+        c.get("last_verified_at") or "-",
+    ))
+'
+}
+
+plak_panel_domains_zones() {
+    local conn="" json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --connection)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --connection."; return 1; }
+                conn="$2"; shift 2 ;;
+            --connection=*) conn="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    conn=$(plak_panel_domains_connection_id "$conn") || return 1
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domain-connections/$conn/zones" || return 1
+    if [ "$json" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin).get("data", [])
+except Exception:
+    print("(invalid zones response)")
+    raise SystemExit(0)
+if not isinstance(items, list) or not items:
+    print("No zones on this connection.")
+    raise SystemExit(0)
+print("%-32s %-36s %-12s %s" % ("NAME", "ZONE ID", "STATUS", "CLAIMED"))
+for z in items:
+    if not isinstance(z, dict):
+        continue
+    if z.get("claimed") and z.get("domain_id"):
+        claimed = "domain #%s" % z.get("domain_id")
+    elif z.get("claimed"):
+        claimed = "claimed elsewhere"
+    else:
+        claimed = "-"
+    print("%-32s %-36s %-12s %s" % (
+        str(z.get("name") or "")[:32], str(z.get("id") or "-")[:36],
+        z.get("status") or "?", claimed,
+    ))
+'
+}
+
+plak_panel_domains_list() {
+    local conn="" page=1 per_page=25 all=0 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --connection)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --connection."; return 1; }
+                conn="$2"; shift 2 ;;
+            --connection=*) conn="${1#*=}"; shift 1 ;;
+            --page) page="$2"; shift 2 ;;
+            --per-page) per_page="$2"; shift 2 ;;
+            --page=*) page="${1#*=}"; shift 1 ;;
+            --per-page=*) per_page="${1#*=}"; shift 1 ;;
+            --all) all=1; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    case "$page" in ''|*[!0-9]*|0) plak_ui_error "Invalid --page."; return 1 ;; esac
+    case "$per_page" in ''|*[!0-9]*|0) plak_ui_error "Invalid --per-page."; return 1 ;; esac
+    [ "$per_page" -gt 100 ] && per_page=100
+    if [ -n "$conn" ]; then
+        conn=$(plak_panel_domains_connection_id "$conn") || return 1
+    fi
+
+    local url="$PLAK_PANEL_URL_OUT/api/v1/domains?page=$page&per_page=$per_page"
+    [ -n "$conn" ] && url="$url&connection_id=$conn"
+    plak_panel_get "$url" || return 1
+    local first="$PLAK_PANEL_JSON"
+
+    if [ "$all" -eq 0 ]; then
+        if [ "$json" -eq 1 ]; then
+            printf '%s\n' "$first"
+        else
+            printf '%s' "$first" | plak_panel_domains_render_list
+            local total last
+            total=$(plak_connect_json_get "$first" "total")
+            last=$(plak_connect_json_get "$first" "last_page")
+            if [ -n "$total" ] && [ "${total:-0}" -gt "$per_page" ] 2>/dev/null; then
+                echo "(showing page $page of $last, $total total — use --all for the full inventory)"
+            fi
+            if [ "$total" = "0" ]; then
+                echo "No domains in $(plak_panel_account_text). Claim one with 'plak panel domains add'."
+            fi
+        fi
+        return 0
+    fi
+
+    local walk_file
+    walk_file=$(mktemp) || return 1
+    PLAK_WALK_FIRST="$first" PLAK_WALK_BASE="$PLAK_PANEL_URL_OUT$(plak_panel_api_path "/domains")" \
+    PLAK_WALK_PER="$per_page" PLAK_WALK_CONN="$conn" PLAK_WALK_TOKEN="$PLAK_SAVED_TOKEN" \
+    PLAK_WALK_CF="${PLAK_CF_ACCESS_TOKEN:-}" python3 -c '
+import json, os, urllib.request
+first = json.loads(os.environ["PLAK_WALK_FIRST"])
+if isinstance(first.get("data"), list) and "last_page" in first:
+    items, last = list(first["data"]), int(first.get("last_page") or 1)
+    base = os.environ["PLAK_WALK_BASE"]
+    conn = os.environ.get("PLAK_WALK_CONN", "")
+    headers = {"Accept": "application/json", "User-Agent": "PlakCLI/panel"}
+    token = os.environ.get("PLAK_WALK_TOKEN", "")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    cf = os.environ.get("PLAK_WALK_CF", "")
+    if cf:
+        headers["CF-Access-Token"] = cf
+    for p in range(2, last + 1):
+        path = "%s?page=%d&per_page=%s" % (base, p, os.environ["PLAK_WALK_PER"])
+        if conn:
+            path += "&connection_id=" + conn
+        req = urllib.request.Request(path, headers=headers)
+        page = json.load(urllib.request.urlopen(req, timeout=20))
+        items.extend(page.get("data", []))
+    print(json.dumps(items))
+else:
+    print(json.dumps(first.get("data", first) if isinstance(first, dict) else first))
+' 2>/dev/null > "$walk_file" || {
+        rm -f "$walk_file"
+        plak_ui_error "Failed while walking pages."
+        return 1
+    }
+    if [ "$json" -eq 1 ]; then
+        cat "$walk_file"; echo ""
+    else
+        cat "$walk_file" | plak_panel_domains_render_list
+    fi
+    rm -f "$walk_file"
+}
+
+plak_panel_domains_show() {
+    local sel="" json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ -z "$sel" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                sel="$1"; shift 1 ;;
+        esac
+    done
+    [ -n "$sel" ] || { plak_ui_error "Usage: plak panel domains show <id|domain> [--json]"; return 1; }
+
+    local item=""
+    if [[ "$sel" =~ ^[0-9]+$ ]]; then
+        plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domains/$sel" || return 1
+        item=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data")
+        [ -n "$item" ] || { plak_ui_error "Invalid domain response."; return 1; }
+    else
+        local page=1 matches="[]" last="" matches_file
+        matches_file=$(mktemp) || return 1
+        while [ "$page" -le 10 ]; do
+            plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domains?page=$page&per_page=100" || { rm -f "$matches_file"; return 1; }
+            PLAK_JSON_DOC="$PLAK_PANEL_JSON" PLAK_SEL="$sel" PLAK_MATCHES="$matches" python3 -c '
+import json, os
+doc = json.loads(os.environ["PLAK_JSON_DOC"])
+matches = json.loads(os.environ.get("PLAK_MATCHES", "[]"))
+for item in doc.get("data", []):
+    if str(item.get("name", "")) == os.environ["PLAK_SEL"]:
+        matches.append(item)
+print(json.dumps(matches))
+' > "$matches_file" 2>/dev/null || { rm -f "$matches_file"; plak_ui_error "Invalid domains response."; return 1; }
+            matches=$(cat "$matches_file")
+            [ -n "$matches" ] || matches="[]"
+            last=$(plak_connect_json_get "$PLAK_PANEL_JSON" "last_page")
+            [ -n "$last" ] && [ "$page" -ge "$last" ] && break
+            page=$((page + 1))
+        done
+        rm -f "$matches_file"
+        local count
+        count=$(PLAK_MATCHES="$matches" python3 -c 'import json, os; print(len(json.loads(os.environ.get("PLAK_MATCHES", "[]"))))' 2>/dev/null)
+        if [ "${count:-0}" = "0" ]; then
+            plak_ui_error "No domain named '$sel' in $(plak_panel_account_text)."
+            return 1
+        fi
+        if [ "${count:-0}" != "1" ]; then
+            local ids
+            ids=$(PLAK_MATCHES="$matches" python3 -c 'import json, os; print(", ".join("#" + str(m.get("id")) for m in json.loads(os.environ["PLAK_MATCHES"])))' 2>/dev/null)
+            plak_ui_error "Domain name '$sel' is ambiguous in $(plak_panel_account_text) ($ids). Use the numeric id with 'plak panel domains show'."
+            return 1
+        fi
+        item=$(printf '%s' "$matches" | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)[0]))')
+    fi
+
+    if [ "$json" -eq 1 ]; then
+        printf '{"data":%s}\n' "$item"
+    else
+        printf '{"data":%s}' "$item" | plak_panel_domains_render_detail
+    fi
+}
+
+plak_panel_domains_add() {
+    local conn="" zone="" name="" json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --connection)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --connection."; return 1; }
+                conn="$2"; shift 2 ;;
+            --connection=*) conn="${1#*=}"; shift 1 ;;
+            --zone)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --zone."; return 1; }
+                zone="$2"; shift 2 ;;
+            --zone=*) zone="${1#*=}"; shift 1 ;;
+            --name)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --name."; return 1; }
+                name="$2"; shift 2 ;;
+            --name=*) name="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    conn=$(plak_panel_domains_connection_id "$conn") || return 1
+    if [ -n "$zone" ] && [ -n "$name" ]; then
+        plak_ui_error "Pass only one of --zone ZONE_ID or --name DOMAIN."
+        return 1
+    fi
+    if [ -z "$zone" ] && [ -z "$name" ]; then
+        plak_ui_error "Missing --zone ZONE_ID or --name DOMAIN. See 'plak panel domains zones --connection $conn'."
+        return 1
+    fi
+    case "$zone" in *[!A-Za-z0-9_-]*) plak_ui_error "Invalid --zone '$zone'."; return 1 ;; esac
+    [ "${#zone}" -le 64 ] || { plak_ui_error "Invalid --zone: maximum 64 characters."; return 1; }
+    case "$name" in *[[:space:]]*) plak_ui_error "Invalid --name '$name'."; return 1 ;; esac
+    [ "${#name}" -le 253 ] || { plak_ui_error "Invalid --name: maximum 253 characters."; return 1; }
+
+    local body
+    body=$(PLAK_CONN="$conn" PLAK_ZONE="$zone" PLAK_NAME="$name" python3 -c '
+import json, os
+doc = {"connection_id": int(os.environ["PLAK_CONN"])}
+if os.environ.get("PLAK_ZONE"):
+    doc["zone_id"] = os.environ["PLAK_ZONE"]
+if os.environ.get("PLAK_NAME"):
+    doc["name"] = os.environ["PLAK_NAME"]
+print(json.dumps(doc))
+')
+    plak_panel_write_call POST "/api/v1/domains" "$body" || return 1
+    if [ "$json" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    local id dname status
+    id=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.id")
+    dname=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.name")
+    status=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.status")
+    echo "Domain #${id:-?} ${dname:-?} is managed by $(plak_panel_account_text) (status: ${status:-unknown})."
+    case "$status" in
+        pending_delegation)
+            echo "Point the domain nameservers at the provider zone to finish delegation."
+            ;;
+    esac
+}
+
+# --- Zone DNS records (CLI-61) ------------------------------------------
+# Routes: /domains/{id}/dns/records[/{record}] under the selected account.
+# Reads need domains:read + dns.view; writes need domains:dns-write +
+# dns.create/update/delete + dns.write capability on the connection.
+
+plak_panel_domains_resolve_id() {
+    local sel="$1"
+    if [[ "$sel" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$sel"
+        return 0
+    fi
+    local page=1 matches="[]" last="" matches_file
+    matches_file=$(mktemp) || return 1
+    while [ "$page" -le 10 ]; do
+        plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domains?page=$page&per_page=100" || { rm -f "$matches_file"; return 1; }
+        PLAK_JSON_DOC="$PLAK_PANEL_JSON" PLAK_SEL="$sel" PLAK_MATCHES="$matches" python3 -c '
+import json, os
+doc = json.loads(os.environ["PLAK_JSON_DOC"])
+matches = json.loads(os.environ.get("PLAK_MATCHES", "[]"))
+for item in doc.get("data", []):
+    if str(item.get("name", "")) == os.environ["PLAK_SEL"]:
+        matches.append(item)
+print(json.dumps(matches))
+' > "$matches_file" 2>/dev/null || { rm -f "$matches_file"; plak_ui_error "Invalid domains response."; return 1; }
+        matches=$(cat "$matches_file")
+        [ -n "$matches" ] || matches="[]"
+        last=$(plak_connect_json_get "$PLAK_PANEL_JSON" "last_page")
+        [ -n "$last" ] && [ "$page" -ge "$last" ] && break
+        page=$((page + 1))
+    done
+    rm -f "$matches_file"
+    local id
+    id=$(PLAK_MATCHES="$matches" python3 -c '
+import json, os
+matches = json.loads(os.environ.get("PLAK_MATCHES", "[]"))
+if len(matches) == 1:
+    print(matches[0].get("id", ""))
+elif len(matches) > 1:
+    print("ambiguous:" + ",".join("#%s" % m.get("id") for m in matches))
+' 2>/dev/null)
+    if [ -z "$id" ]; then
+        plak_ui_error "No domain named '$sel' in $(plak_panel_account_text)."
+        return 1
+    fi
+    case "$id" in
+        ambiguous:*)
+            plak_ui_error "Domain name '$sel' is ambiguous in $(plak_panel_account_text) (${id#ambiguous:}). Use the numeric domain id."
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$id"
+}
+
+plak_panel_domains_dns_render_list() {
+    python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("(invalid DNS response)")
+    raise SystemExit(0)
+items = doc.get("data", doc) if isinstance(doc, dict) else doc
+if not isinstance(items, list) or not items:
+    print("(none)")
+    raise SystemExit(0)
+print("%-14s %-6s %-28s %-38s %-6s %-6s %-6s %s" % ("ID", "TYPE", "NAME", "CONTENT", "TTL", "PROXY", "PRIO", "STATUS"))
+for r in items:
+    if not isinstance(r, dict):
+        continue
+    content = r.get("content")
+    if content is None and isinstance(r.get("data"), dict):
+        content = json.dumps(r["data"], sort_keys=True)
+    status = "editable" if r.get("editable") else "read-only:%s" % (r.get("read_only_reason") or "?")
+    print("%-14s %-6s %-28s %-38s %-6s %-6s %-6s %s" % (
+        str(r.get("id") or "?")[:14], r.get("type") or "?", str(r.get("relative_name") or r.get("name") or "")[:28],
+        str(content or "")[:38], r.get("ttl") if r.get("ttl") is not None else "-",
+        "proxy" if r.get("proxied") else "-", r.get("priority") if r.get("priority") is not None else "-",
+        status,
+    ))
+'
+}
+
+plak_panel_domains_dns_summarize() {
+    python3 -c '
+import json, sys
+try:
+    r = json.load(sys.stdin)
+except Exception:
+    print("(invalid record)")
+    raise SystemExit(0)
+if isinstance(r, dict) and isinstance(r.get("data"), dict) and r["data"].get("id"):
+    r = r["data"]
+content = r.get("content")
+if content is None and isinstance(r.get("data"), dict):
+    content = json.dumps(r["data"], sort_keys=True)
+extra = []
+if r.get("priority") is not None:
+    extra.append("priority %s" % r["priority"])
+if r.get("ttl") is not None:
+    extra.append("ttl %s" % r["ttl"])
+if r.get("proxied"):
+    extra.append("proxied")
+suffix = (" (%s)" % ", ".join(extra)) if extra else ""
+print("%s %s -> %s%s" % (r.get("type") or "?", r.get("relative_name") or r.get("name") or "?", content or "-", suffix))
+'
+}
+
+# Fetch one record by id through the paginated list. Sets
+# PLAK_DNS_RECORD_JSON to the record object; fails without writing when
+# the record is not in this zone.
+plak_panel_domains_dns_fetch_record() {
+    local domain_id="$1" record_id="$2"
+    local page=1 total_pages=1
+    while [ "$page" -le "$total_pages" ] && [ "$page" -le 100 ]; do
+        plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domains/$domain_id/dns/records?page=$page&per_page=100" || return 1
+        local found
+        found=$(printf '%s' "$PLAK_PANEL_JSON" | PLAK_RID="$record_id" python3 -c '
+import json, os, sys
+doc = json.load(sys.stdin)
+for r in doc.get("data", []):
+    if str(r.get("id", "")) == os.environ["PLAK_RID"]:
+        print(json.dumps(r, sort_keys=True))
+        break
+')
+        if [ -n "$found" ]; then
+            PLAK_DNS_RECORD_JSON="$found"
+            return 0
+        fi
+        total_pages=$(plak_connect_json_get "$PLAK_PANEL_JSON" "meta.total_pages")
+        case "$total_pages" in ''|*[!0-9]*) total_pages=1 ;; esac
+        page=$((page + 1))
+    done
+    plak_ui_error "DNS record '$record_id' not found in this zone."
+    return 1
+}
+
+# DNS write with domain-specific error enrichment. Args: METHOD PATH BODY
+plak_panel_domains_dns_write() {
+    local method="$1" path="$2" body="${3:-}"
+    if plak_panel_write_call "$method" "$path" "$body"; then
+        return 0
+    fi
+    local code msg
+    code=$(plak_connect_json_get "$PLAK_HTTP_BODY" "code")
+    msg=$(plak_connect_json_get "$PLAK_HTTP_BODY" "message")
+    if [ "${PLAK_HTTP_CURL_EXIT:-0}" = "28" ]; then
+        plak_ui_error "The DNS write outcome is uncertain (timeout after sending). Re-read the zone with 'plak panel domains dns list <domain>' before retrying; do not blind-repeat the write."
+        return 1
+    fi
+    case "${PLAK_HTTP_STATUS:-} ${code}" in
+        *domain.dns_record_conflict*)
+            local current
+            current=$(printf '%s' "$PLAK_HTTP_BODY" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+    print(json.dumps(doc.get("current") or {}))
+except Exception:
+    print("{}")
+')
+            if [ -n "$current" ] && [ "$current" != "{}" ]; then
+                printf 'Current record: %s\n' "$(printf '%s' "$current" | plak_panel_domains_dns_summarize)" >&2
+            fi
+            plak_ui_error "The record changed since you read it. Re-read it with 'plak panel domains dns list <domain> --json' and retry with a fresh --expected-json/--expected-file snapshot. Nothing was retried automatically."
+            ;;
+        *domain.dns_record_invalid*)
+            printf '%s' "$PLAK_HTTP_BODY" | python3 -c '
+import json, sys
+try:
+    errors = json.load(sys.stdin).get("errors") or {}
+except Exception:
+    raise SystemExit(0)
+for field, messages in errors.items():
+    if isinstance(messages, list):
+        for m in messages:
+            print("  %s: %s" % (field, m), file=sys.stderr)
+'
+            ;;
+        *domain.dns_write_uncertain*|*502*)
+            plak_ui_error "The DNS write outcome is uncertain${code:+ ($code)}${msg:+: $msg} Re-read the zone with 'plak panel domains dns list <domain>' before retrying; do not blind-repeat the write."
+            ;;
+        *429*|*domain.provider_rate_limited*)
+            plak_ui_error "Rate limited by the provider${PLAK_HTTP_RETRY_AFTER:+ (retry after ${PLAK_HTTP_RETRY_AFTER}s)}. Re-read the record before retrying."
+            ;;
+        *domain.dns_record_read_only*)
+            plak_ui_error "This record is read-only in the panel (provider-managed or unsupported type) and cannot be edited or deleted here."
+            ;;
+        *domain.authorization_expired*)
+            plak_ui_error "The provider authorization expired. Reconnect with 'plak panel domains connect' and retry; nothing was written."
+            ;;
+        *domain.connection_capability_missing*)
+            plak_ui_error "This connection lacks the dns.write provider capability. Reconnect granting it ('plak panel domains connect --capability dns.write --capability dns.read') and retry."
+            ;;
+    esac
+    return 1
+}
+
+plak_panel_domains_dns_body() {
+    # Builds the create/update JSON from DNS_FIELD_* globals (set by
+    # plak_panel_domains_dns_parse_fields). Update mode only includes set
+    # fields; create always includes type/name.
+    PLAK_D_MODE="$DNS_MODE" PLAK_D_TYPE="$DNS_TYPE" PLAK_D_NAME="$DNS_NAME" \
+    PLAK_D_CONTENT="$DNS_CONTENT" PLAK_D_HAS_CONTENT="$DNS_HAS_CONTENT" \
+    PLAK_D_TTL="$DNS_TTL" PLAK_D_HAS_TTL="$DNS_HAS_TTL" \
+    PLAK_D_PROXIED="$DNS_PROXIED" PLAK_D_PRIORITY="$DNS_PRIORITY" PLAK_D_HAS_PRIORITY="$DNS_HAS_PRIORITY" \
+    PLAK_D_WEIGHT="$DNS_WEIGHT" PLAK_D_HAS_WEIGHT="$DNS_HAS_WEIGHT" \
+    PLAK_D_PORT="$DNS_PORT" PLAK_D_HAS_PORT="$DNS_HAS_PORT" \
+    PLAK_D_TARGET="$DNS_TARGET" PLAK_D_HAS_TARGET="$DNS_HAS_TARGET" \
+    PLAK_D_DATA="$DNS_DATA" PLAK_D_HAS_DATA="$DNS_HAS_DATA" \
+    PLAK_D_EXPECTED="$DNS_EXPECTED_JSON" \
+    python3 -c '
+import json, os, sys
+mode = os.environ.get("PLAK_D_MODE", "add")
+doc = {}
+if mode == "add" or os.environ.get("PLAK_D_TYPE"):
+    doc["type"] = os.environ["PLAK_D_TYPE"]
+if mode == "add":
+    doc["name"] = os.environ.get("PLAK_D_NAME") or "@"
+elif os.environ.get("PLAK_D_NAME"):
+    doc["name"] = os.environ["PLAK_D_NAME"]
+if os.environ.get("PLAK_D_HAS_CONTENT") == "1":
+    doc["content"] = os.environ["PLAK_D_CONTENT"]
+if os.environ.get("PLAK_D_HAS_TTL") == "1":
+    doc["ttl"] = int(os.environ["PLAK_D_TTL"])
+if os.environ.get("PLAK_D_PROXIED") in ("true", "false"):
+    doc["proxied"] = os.environ["PLAK_D_PROXIED"] == "true"
+if os.environ.get("PLAK_D_HAS_PRIORITY") == "1":
+    doc["priority"] = int(os.environ["PLAK_D_PRIORITY"])
+if os.environ.get("PLAK_D_HAS_WEIGHT") == "1":
+    doc["weight"] = int(os.environ["PLAK_D_WEIGHT"])
+if os.environ.get("PLAK_D_HAS_PORT") == "1":
+    doc["port"] = int(os.environ["PLAK_D_PORT"])
+if os.environ.get("PLAK_D_HAS_TARGET") == "1":
+    doc["target"] = os.environ["PLAK_D_TARGET"]
+if os.environ.get("PLAK_D_HAS_DATA") == "1":
+    try:
+        data = json.loads(os.environ["PLAK_D_DATA"])
+    except Exception:
+        print("Invalid --data JSON.", file=sys.stderr)
+        raise SystemExit(1)
+    if not isinstance(data, dict):
+        print("--data must be a JSON object.", file=sys.stderr)
+        raise SystemExit(1)
+    doc["data"] = data
+if os.environ.get("PLAK_D_EXPECTED"):
+    try:
+        doc["expected"] = json.loads(os.environ["PLAK_D_EXPECTED"])
+    except Exception:
+        print("Invalid expected snapshot JSON.", file=sys.stderr)
+        raise SystemExit(1)
+print(json.dumps(doc))
+'
+}
+
+plak_panel_domains_dns_parse_fields() {
+    DNS_MODE="$1"
+    shift
+    DNS_TYPE=""; DNS_NAME="@"; DNS_CONTENT=""; DNS_HAS_CONTENT=0
+    DNS_TTL=""; DNS_HAS_TTL=0; DNS_PROXIED=""; DNS_PRIORITY=""; DNS_HAS_PRIORITY=0
+    DNS_WEIGHT=""; DNS_HAS_WEIGHT=0; DNS_PORT=""; DNS_HAS_PORT=0
+    DNS_TARGET=""; DNS_HAS_TARGET=0; DNS_DATA=""; DNS_HAS_DATA=0
+    DNS_EXPECTED_JSON=""; DNS_YES=0; DNS_JSON=0
+    local expected_file=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --type)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --type."; return 1; }
+                DNS_TYPE=$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]'); shift 2 ;;
+            --type=*) DNS_TYPE=$(printf '%s' "${1#*=}" | tr '[:lower:]' '[:upper:]'); shift 1 ;;
+            --name)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --name."; return 1; }
+                DNS_NAME="$2"; shift 2 ;;
+            --name=*) DNS_NAME="${1#*=}"; shift 1 ;;
+            --content)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --content."; return 1; }
+                DNS_CONTENT="$2"; DNS_HAS_CONTENT=1; shift 2 ;;
+            --content=*) DNS_CONTENT="${1#*=}"; DNS_HAS_CONTENT=1; shift 1 ;;
+            --ttl)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --ttl."; return 1; }
+                DNS_TTL="$2"; DNS_HAS_TTL=1; shift 2 ;;
+            --ttl=*) DNS_TTL="${1#*=}"; DNS_HAS_TTL=1; shift 1 ;;
+            --proxy|--proxied) DNS_PROXIED="true"; shift 1 ;;
+            --no-proxy|--no-proxied) DNS_PROXIED="false"; shift 1 ;;
+            --priority)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --priority."; return 1; }
+                DNS_PRIORITY="$2"; DNS_HAS_PRIORITY=1; shift 2 ;;
+            --priority=*) DNS_PRIORITY="${1#*=}"; DNS_HAS_PRIORITY=1; shift 1 ;;
+            --weight)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --weight."; return 1; }
+                DNS_WEIGHT="$2"; DNS_HAS_WEIGHT=1; shift 2 ;;
+            --weight=*) DNS_WEIGHT="${1#*=}"; DNS_HAS_WEIGHT=1; shift 1 ;;
+            --port)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --port."; return 1; }
+                DNS_PORT="$2"; DNS_HAS_PORT=1; shift 2 ;;
+            --port=*) DNS_PORT="${1#*=}"; DNS_HAS_PORT=1; shift 1 ;;
+            --target)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --target."; return 1; }
+                DNS_TARGET="$2"; DNS_HAS_TARGET=1; shift 2 ;;
+            --target=*) DNS_TARGET="${1#*=}"; DNS_HAS_TARGET=1; shift 1 ;;
+            --data)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --data."; return 1; }
+                DNS_DATA="$2"; DNS_HAS_DATA=1; shift 2 ;;
+            --data=*) DNS_DATA="${1#*=}"; DNS_HAS_DATA=1; shift 1 ;;
+            --expected-json)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --expected-json."; return 1; }
+                [ -z "$DNS_EXPECTED_JSON" ] && [ -z "$expected_file" ] || { plak_ui_error "Pass only one of --expected-json/--expected-file."; return 1; }
+                DNS_EXPECTED_JSON="$2"; shift 2 ;;
+            --expected-json=*) DNS_EXPECTED_JSON="${1#*=}"; shift 1 ;;
+            --expected-file)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --expected-file."; return 1; }
+                [ -z "$DNS_EXPECTED_JSON" ] && [ -z "$expected_file" ] || { plak_ui_error "Pass only one of --expected-json/--expected-file."; return 1; }
+                expected_file="$2"; shift 2 ;;
+            --expected-file=*) expected_file="${1#*=}"; shift 1 ;;
+            --yes|-y) DNS_YES=1; shift 1 ;;
+            --json) DNS_JSON=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    if [ -n "$expected_file" ]; then
+        [ -f "$expected_file" ] || { plak_ui_error "Expected snapshot file '$expected_file' not found."; return 1; }
+        DNS_EXPECTED_JSON=$(PLAK_EXP_FILE="$expected_file" python3 -c '
+import json, os, sys
+try:
+    with open(os.environ["PLAK_EXP_FILE"], encoding="utf-8") as fh:
+        doc = json.load(fh)
+except Exception as exc:
+    print("Cannot read expected snapshot: %s" % exc, file=sys.stderr)
+    raise SystemExit(1)
+if isinstance(doc, dict) and isinstance(doc.get("data"), dict) and doc["data"].get("id"):
+    doc = doc["data"]
+elif isinstance(doc, dict) and isinstance(doc.get("data"), list):
+    print("Expected snapshot must be a single record object, not a list envelope. Save one record from dns list --json.", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(doc, dict):
+    print("Expected snapshot must be a JSON object.", file=sys.stderr)
+    raise SystemExit(1)
+print(json.dumps(doc, sort_keys=True))
+') || return 1
+    fi
+    if [ -n "$DNS_EXPECTED_JSON" ]; then
+        printf '%s' "$DNS_EXPECTED_JSON" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("Invalid expected snapshot JSON.", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(doc, dict):
+    print("Expected snapshot must be a JSON object.", file=sys.stderr)
+    raise SystemExit(1)
+' || return 1
+    fi
+    return 0
+}
+
+plak_panel_domains_dns_validate_fields() {
+    # Args: effective_type_for_proxy_check ("" = use DNS_TYPE)
+    if [ "$DNS_MODE" = "add" ] && [ -z "$DNS_TYPE" ]; then
+        plak_ui_error "Missing --type (A, AAAA, CAA, CNAME, MX, SRV or TXT)."
+        return 1
+    fi
+    if [ -n "$DNS_TYPE" ]; then
+        case "$DNS_TYPE" in
+            A|AAAA|CAA|CNAME|MX|SRV|TXT) ;;
+            *) plak_ui_error "Unsupported DNS type '$DNS_TYPE'. Allowed: A, AAAA, CAA, CNAME, MX, TXT, SRV."; return 1 ;;
+        esac
+    fi
+    if [ "$DNS_HAS_TTL" = "1" ]; then
+        case "$DNS_TTL" in
+            ''|*[!0-9]*) plak_ui_error "Invalid --ttl '$DNS_TTL': use 1 (automatic) or 60..86400."; return 1 ;;
+        esac
+        if [ "$DNS_TTL" != "1" ] && { [ "$DNS_TTL" -lt 60 ] || [ "$DNS_TTL" -gt 86400 ]; }; then
+            plak_ui_error "Invalid --ttl '$DNS_TTL': use 1 (automatic) or 60..86400."
+            return 1
+        fi
+    fi
+    local numeric var_name
+    for var_name in DNS_PRIORITY DNS_WEIGHT DNS_PORT; do
+        eval "numeric=\$$var_name"
+        if [ -n "$numeric" ]; then
+            case "$numeric" in
+                ''|*[!0-9]*) plak_ui_error "Numeric fields must be non-negative integers."; return 1 ;;
+            esac
+        fi
+    done
+    [ "$DNS_HAS_PORT" = "1" ] && { [ "$DNS_PORT" -lt 1 ] || [ "$DNS_PORT" -gt 65535 ]; } && { plak_ui_error "Invalid --port: 1..65535."; return 1; }
+    if [ "$DNS_MODE" = "add" ]; then
+        case "$DNS_TYPE" in
+            SRV)
+                if [ "$DNS_HAS_CONTENT" != "1" ] && { [ "$DNS_HAS_TARGET" != "1" ] || [ "$DNS_HAS_PORT" != "1" ] || [ "$DNS_HAS_WEIGHT" != "1" ]; }; then
+                    plak_ui_error "SRV needs --content 'weight port target' or structured --weight --port --target [--priority]."
+                    return 1
+                fi
+                ;;
+            CAA)
+                if [ "$DNS_HAS_CONTENT" != "1" ] && [ "$DNS_HAS_DATA" != "1" ]; then
+                    plak_ui_error "CAA needs --content '0 issue \"...\"' or --data JSON."
+                    return 1
+                fi
+                ;;
+            *)
+                [ "$DNS_HAS_CONTENT" = "1" ] || { plak_ui_error "Missing --content for type $DNS_TYPE."; return 1; }
+                ;;
+        esac
+    fi
+    if [ "$DNS_PROXIED" = "true" ]; then
+        local eff_type="${1:-$DNS_TYPE}"
+        case "$eff_type" in
+            A|AAAA|CNAME) ;;
+            *) plak_ui_error "Only A, AAAA and CNAME records can be proxied${eff_type:+ (effective type $eff_type)}."; return 1 ;;
+        esac
+    fi
+}
+
+plak_panel_domains_dns_list() {
+    local sel="" type="" name="" content="" page=1 per_page=50 all=0 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --type)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --type."; return 1; }
+                type="$2"; shift 2 ;;
+            --type=*) type="${1#*=}"; shift 1 ;;
+            --name)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --name."; return 1; }
+                name="$2"; shift 2 ;;
+            --name=*) name="${1#*=}"; shift 1 ;;
+            --content)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --content."; return 1; }
+                content="$2"; shift 2 ;;
+            --content=*) content="${1#*=}"; shift 1 ;;
+            --page)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --page."; return 1; }
+                page="$2"; shift 2 ;;
+            --page=*) page="${1#*=}"; shift 1 ;;
+            --per-page)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --per-page."; return 1; }
+                per_page="$2"; shift 2 ;;
+            --per-page=*) per_page="${1#*=}"; shift 1 ;;
+            --all) all=1; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ -z "$sel" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                sel="$1"; shift 1 ;;
+        esac
+    done
+    [ -n "$sel" ] || { plak_ui_error "Usage: plak panel domains dns list <domain> [--json]"; return 1; }
+    case "$page" in ''|*[!0-9]*|0) plak_ui_error "Invalid --page."; return 1 ;; esac
+    case "$per_page" in ''|*[!0-9]*|0) plak_ui_error "Invalid --per-page."; return 1 ;; esac
+    [ "$per_page" -gt 100 ] && per_page=100
+    local domain_id
+    domain_id=$(plak_panel_domains_resolve_id "$sel") || return 1
+    local query
+    query=$(PLAK_Q_PAGE="$page" PLAK_Q_PER="$per_page" PLAK_Q_TYPE="$type" PLAK_Q_NAME="$name" PLAK_Q_CONTENT="$content" python3 -c '
+import os, urllib.parse
+pairs = [("page", os.environ["PLAK_Q_PAGE"]), ("per_page", os.environ["PLAK_Q_PER"])]
+for key, env in (("type", "PLAK_Q_TYPE"), ("name", "PLAK_Q_NAME"), ("content", "PLAK_Q_CONTENT")):
+    if os.environ.get(env):
+        pairs.append((key, os.environ[env]))
+print(urllib.parse.urlencode(pairs))
+')
+    local base_path="/api/v1/domains/$domain_id/dns/records"
+    plak_panel_get "$PLAK_PANEL_URL_OUT$base_path?$query" || return 1
+    local first="$PLAK_PANEL_JSON"
+
+    if [ "$all" -eq 0 ]; then
+        if [ "$json" -eq 1 ]; then
+            printf '%s\n' "$first"
+        else
+            printf '%s' "$first" | plak_panel_domains_dns_render_list
+            local total_pages cur_page total
+            total_pages=$(plak_connect_json_get "$first" "meta.total_pages")
+            cur_page=$(plak_connect_json_get "$first" "meta.page")
+            total=$(plak_connect_json_get "$first" "meta.total_count")
+            case "$total_pages" in ''|*[!0-9]*) total_pages=1 ;; esac
+            case "$cur_page" in ''|*[!0-9]*) cur_page="$page" ;; esac
+            if [ "$total_pages" -gt "$cur_page" ] 2>/dev/null; then
+                echo "(showing page $cur_page of $total_pages, ${total:-?} total — use --all for every record)"
+            fi
+            if [ "$total" = "0" ]; then
+                echo "No DNS records in domain #$domain_id."
+            fi
+        fi
+        return 0
+    fi
+
+    # --all: walk pages through the panel paginator meta.
+    local total_pages_walk
+    total_pages_walk=$(plak_connect_json_get "$first" "meta.total_pages")
+    case "$total_pages_walk" in ''|*[!0-9]*) total_pages_walk=1 ;; esac
+    local walk_file p
+    walk_file=$(mktemp) || return 1
+    printf '%s' "$first" | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)))' > "$walk_file"
+    p=2
+    while [ "$p" -le "$total_pages_walk" ] && [ "$p" -le 100 ]; do
+        local q2
+        q2=$(PLAK_Q_PAGE="$p" PLAK_Q_PER="$per_page" PLAK_Q_TYPE="$type" PLAK_Q_NAME="$name" PLAK_Q_CONTENT="$content" python3 -c '
+import os, urllib.parse
+pairs = [("page", os.environ["PLAK_Q_PAGE"]), ("per_page", os.environ["PLAK_Q_PER"])]
+for key, env in (("type", "PLAK_Q_TYPE"), ("name", "PLAK_Q_NAME"), ("content", "PLAK_Q_CONTENT")):
+    if os.environ.get(env):
+        pairs.append((key, os.environ[env]))
+print(urllib.parse.urlencode(pairs))
+')
+        plak_panel_get "$PLAK_PANEL_URL_OUT$base_path?$q2" || { rm -f "$walk_file"; return 1; }
+        printf '%s' "$PLAK_PANEL_JSON" | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)))' >> "$walk_file"
+        p=$((p + 1))
+    done
+    if [ "$json" -eq 1 ]; then
+        PLAK_WALK_FILE="$walk_file" python3 -c '
+import json, os
+docs = []
+with open(os.environ["PLAK_WALK_FILE"], encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if line:
+            docs.append(json.loads(line))
+items = []
+for doc in docs:
+    items.extend(doc.get("data", []))
+meta = dict(docs[0].get("meta", {})) if docs else {}
+print(json.dumps({"data": items, "meta": meta}, sort_keys=True))
+'
+    else
+        PLAK_WALK_FILE="$walk_file" python3 -c '
+import json, os
+items = []
+with open(os.environ["PLAK_WALK_FILE"], encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if line:
+            items.extend(json.loads(line).get("data", []))
+print(json.dumps({"data": items}))
+' | plak_panel_domains_dns_render_list
+    fi
+    rm -f "$walk_file"
+}
+
+plak_panel_domains_dns_add() {
+    local sel="${1:-}"
+    [ -n "$sel" ] || { plak_ui_error "Usage: plak panel domains dns add <domain> --type T [fields]"; return 1; }
+    shift
+    plak_panel_domains_dns_parse_fields add "$@" || return 1
+    plak_panel_domains_dns_validate_fields || return 1
+    local domain_id
+    domain_id=$(plak_panel_domains_resolve_id "$sel") || return 1
+    local body
+    body=$(plak_panel_domains_dns_body) || return 1
+    plak_panel_domains_dns_write POST "/api/v1/domains/$domain_id/dns/records" "$body" || return 1
+    if [ "$DNS_JSON" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+r = json.load(sys.stdin).get("data", {})
+print("Record created: %s %s -> %s (id %s)" % (
+    r.get("type", "?"), r.get("relative_name") or r.get("name") or "?",
+    r.get("content") or "-", r.get("id") or "?"))
+'
+}
+
+plak_panel_domains_dns_update() {
+    local sel="${1:-}" record_id="${2:-}"
+    [ -n "$sel" ] && [ -n "$record_id" ] || { plak_ui_error "Usage: plak panel domains dns update <domain> <record-id> [fields]"; return 1; }
+    shift 2
+    plak_panel_domains_dns_parse_fields update "$@" || return 1
+    local domain_id
+    domain_id=$(plak_panel_domains_resolve_id "$sel") || return 1
+    plak_panel_domains_dns_fetch_record "$domain_id" "$record_id" || return 1
+    local editable current_type
+    editable=$(printf '%s' "$PLAK_DNS_RECORD_JSON" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin).get("editable") else "false")')
+    current_type=$(plak_connect_json_get "$PLAK_DNS_RECORD_JSON" "type")
+    if [ "$editable" != "true" ]; then
+        local reason
+        reason=$(plak_connect_json_get "$PLAK_DNS_RECORD_JSON" "read_only_reason")
+        plak_ui_error "Record '$record_id' is read-only${reason:+ ($reason)} and cannot be edited here. Nothing was written."
+        return 1
+    fi
+    local eff_type="$DNS_TYPE"
+    [ -n "$eff_type" ] || eff_type="$current_type"
+    plak_panel_domains_dns_validate_fields "$eff_type" || return 1
+    local body
+    body=$(plak_panel_domains_dns_body) || return 1
+    if printf '%s' "$body" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+raise SystemExit(0 if set(doc) - {"expected"} else 1)
+'; then
+        :
+    else
+        plak_ui_error "No fields to update. Pass at least one of --type/--name/--content/--ttl/--proxy/--no-proxy/--priority/--data/--weight/--port/--target."
+        return 1
+    fi
+    plak_panel_domains_dns_write PATCH "/api/v1/domains/$domain_id/dns/records/$record_id" "$body" || return 1
+    if [ "$DNS_JSON" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+r = json.load(sys.stdin).get("data", {})
+print("Record updated: %s %s -> %s (id %s)" % (
+    r.get("type", "?"), r.get("relative_name") or r.get("name") or "?",
+    r.get("content") or "-", r.get("id") or "?"))
+'
+}
+
+plak_panel_domains_dns_del() {
+    local sel="${1:-}" record_id="${2:-}"
+    [ -n "$sel" ] && [ -n "$record_id" ] || { plak_ui_error "Usage: plak panel domains dns del <domain> <record-id> [--yes]"; return 1; }
+    shift 2
+    plak_panel_domains_dns_parse_fields del "$@" || return 1
+    local domain_id
+    domain_id=$(plak_panel_domains_resolve_id "$sel") || return 1
+    plak_panel_domains_dns_fetch_record "$domain_id" "$record_id" || return 1
+    local editable
+    editable=$(printf '%s' "$PLAK_DNS_RECORD_JSON" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin).get("editable") else "false")')
+    if [ "$editable" != "true" ]; then
+        local reason
+        reason=$(plak_connect_json_get "$PLAK_DNS_RECORD_JSON" "read_only_reason")
+        plak_ui_error "Record '$record_id' is read-only${reason:+ ($reason)} and cannot be deleted here. Nothing was written."
+        return 1
+    fi
+    if [ "$DNS_YES" -eq 0 ]; then
+        local summary
+        summary=$(printf '%s' "$PLAK_DNS_RECORD_JSON" | plak_panel_domains_dns_summarize)
+        plak_panel_write_confirm "Delete DNS record $summary?" 0 || return 1
+    fi
+    local body="{}"
+    if [ -n "$DNS_EXPECTED_JSON" ]; then
+        body=$(PLAK_EXP="$DNS_EXPECTED_JSON" python3 -c 'import json, os; print(json.dumps({"expected": json.loads(os.environ["PLAK_EXP"])}))')
+    fi
+    plak_panel_domains_dns_write DELETE "/api/v1/domains/$domain_id/dns/records/$record_id" "$body" || return 1
+    if [ "$DNS_JSON" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    echo "Record $record_id deleted."
+}
+
+plak_panel_domains_dns() {
+    local verb="${1:-help}"
+    [ $# -gt 0 ] && shift
+    case "$verb" in
+        help|--help|-h)
+            plak_panel_domains_dns_help
+            return 0
+            ;;
+        list) plak_panel_domains_dns_list "$@" ;;
+        add) plak_panel_domains_dns_add "$@" ;;
+        update) plak_panel_domains_dns_update "$@" ;;
+        del|delete|rm) plak_panel_domains_dns_del "$@" ;;
+        *)
+            plak_ui_error "Unknown dns action '$verb'"
+            plak_panel_domains_dns_help
+            return 1
+            ;;
+    esac
+}
+
+# --- Zone SSL/TLS settings (CLI-62) ---------------------------------------
+# GET/PATCH /domains/{id}/tls. Visitor (edge) settings and the origin
+# mode have separate grants (tls.edge / tls.origin); the panel reports
+# plan capabilities and per-hostname edge coverage — never deduced here.
+
+plak_panel_domains_tls_render() {
+    python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("(invalid TLS response)")
+    raise SystemExit(0)
+d = doc.get("data", doc) if isinstance(doc, dict) else {}
+if not isinstance(d, dict):
+    d = {}
+visitor = d.get("visitor") if isinstance(d.get("visitor"), dict) else {}
+origin = d.get("origin") if isinstance(d.get("origin"), dict) else {}
+plan = d.get("plan") if isinstance(d.get("plan"), dict) else {}
+plan_text = plan.get("name") or plan.get("id") or "unknown"
+print("TLS settings for domain #%s (zone %s, plan %s)" % (d.get("domain_id", "?"), d.get("zone_id") or "?", plan_text))
+supported = visitor.get("supported_min_tls_versions")
+supported_text = ", ".join(str(v) for v in supported) if isinstance(supported, list) else "?"
+tls13_text = "on" if visitor.get("tls_1_3") else "off"
+tls13_avail = "available on this plan" if visitor.get("tls_1_3_supported") else "not available on this plan"
+print("Visitor (edge): minimum TLS %s; TLS 1.3 %s (%s; supported minimum versions: %s)" % (
+    visitor.get("min_tls_version") or "?", tls13_text, tls13_avail, supported_text))
+universal = visitor.get("universal_ssl") if isinstance(visitor.get("universal_ssl"), dict) else {}
+u_text = universal.get("status") or "unknown"
+if universal.get("expiration"):
+    u_text += " (expires %s)" % universal["expiration"]
+if universal.get("certificate_authority"):
+    u_text += " via %s" % universal["certificate_authority"]
+print("Universal SSL (edge certificate): %s" % u_text)
+print("Visitor settings editable: %s" % ("yes" if visitor.get("can_edit") else "no"))
+modes = origin.get("supported_modes")
+modes_text = ", ".join(str(m) for m in modes) if isinstance(modes, list) else "off, flexible, full, strict"
+print("Origin mode: %s (supported: %s); editable: %s" % (
+    origin.get("mode") or "?", modes_text, "yes" if origin.get("can_edit") else "no"))
+hostnames = d.get("hostnames") if isinstance(d.get("hostnames"), list) else []
+labels = {
+    "covered": "covered by the edge certificate",
+    "dns_only": "DNS-only: HTTPS is served by the origin certificate",
+    "not_covered": "proxied but NOT covered by the edge certificate",
+    "pending": "edge certificate still pending",
+    "no_record": "no DNS record in this zone",
+}
+if hostnames:
+    print("Hostnames in this zone:")
+    for h in hostnames:
+        if not isinstance(h, dict):
+            continue
+        sites = h.get("site_ids") if isinstance(h.get("site_ids"), list) else []
+        sites_text = ("site #" + ", #".join(str(s) for s in sites)) if sites else "no Plak site"
+        print("  %s (%s): %s [via %s]" % (
+            h.get("hostname") or "?", sites_text,
+            labels.get(h.get("status") or "", h.get("status") or "?"),
+            h.get("https_via") or "?"))
+scope = d.get("scope") if isinstance(d.get("scope"), dict) else {}
+affected = scope.get("affected_sites") if isinstance(scope.get("affected_sites"), list) else []
+print("Scope: zone settings affect every hostname above (%d Plak site(s)); other hosts in this zone outside Plak are affected too." % len(affected))
+'
+}
+
+plak_panel_domains_tls_write() {
+    local path="$1" body="$2"
+    if plak_panel_write_call PATCH "$path" "$body"; then
+        return 0
+    fi
+    local code msg
+    code=$(plak_connect_json_get "$PLAK_HTTP_BODY" "code")
+    msg=$(plak_connect_json_get "$PLAK_HTTP_BODY" "message")
+    if [ "${PLAK_HTTP_CURL_EXIT:-0}" = "28" ]; then
+        plak_ui_error "The TLS write outcome is uncertain (timeout after sending). Re-read the settings with 'plak panel domains tls <domain>' before retrying."
+        return 1
+    fi
+    case "${PLAK_HTTP_STATUS:-} ${code}" in
+        *domain.tls_write_uncertain*)
+            local current
+            current=$(printf '%s' "$PLAK_HTTP_BODY" | python3 -c '
+import json, sys
+try:
+    print(json.dumps(json.load(sys.stdin).get("current") or {}))
+except Exception:
+    print("{}")
+')
+            if [ -n "$current" ] && [ "$current" != "{}" ]; then
+                echo "Current settings after the uncertain write:" >&2
+                printf '{"data":%s}' "$current" | plak_panel_domains_tls_render >&2
+            fi
+            plak_ui_error "The TLS write could not be confirmed${msg:+: $msg} Re-read the settings above with 'plak panel domains tls <domain>' before retrying."
+            ;;
+        *domain.tls_setting_unavailable*)
+            printf '%s' "$PLAK_HTTP_BODY" | python3 -c '
+import json, sys
+try:
+    errors = json.load(sys.stdin).get("errors") or {}
+except Exception:
+    errors = {}
+for field, messages in errors.items():
+    if isinstance(messages, list):
+        for m in messages:
+            print("  %s: %s" % (field, m), file=sys.stderr)
+'
+            plak_ui_error "That setting is not available on this zone plan. Nothing was changed."
+            ;;
+        *domain.tls_invalid*)
+            printf '%s' "$PLAK_HTTP_BODY" | python3 -c '
+import json, sys
+try:
+    errors = json.load(sys.stdin).get("errors") or {}
+except Exception:
+    errors = {}
+for field, messages in errors.items():
+    if isinstance(messages, list):
+        for m in messages:
+            print("  %s: %s" % (field, m), file=sys.stderr)
+'
+            ;;
+        *domain.tls_edit_not_permitted*)
+            plak_ui_error "This token/account cannot edit those TLS settings (visitor settings need tls.edge, origin mode needs tls.origin, plus the domains:tls-write scope). Nothing was changed."
+            ;;
+        *domain.connection_capability_missing*)
+            plak_ui_error "This connection lacks the tls.write provider capability. Reconnect granting it ('plak panel domains connect --capability tls.write --capability tls.read') and retry."
+            ;;
+        *domain.authorization_expired*)
+            plak_ui_error "The provider authorization expired. Reconnect with 'plak panel domains connect' and retry; nothing was changed."
+            ;;
+        *429*|*domain.provider_rate_limited*)
+            plak_ui_error "Rate limited by the provider${PLAK_HTTP_RETRY_AFTER:+ (retry after ${PLAK_HTTP_RETRY_AFTER}s)}. Re-read the settings before retrying."
+            ;;
+    esac
+    return 1
+}
+
+plak_panel_domains_tls_show() {
+    local sel="" json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ -z "$sel" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                sel="$1"; shift 1 ;;
+        esac
+    done
+    [ -n "$sel" ] || { plak_ui_error "Usage: plak panel domains tls <domain> [--json]"; return 1; }
+    local domain_id
+    domain_id=$(plak_panel_domains_resolve_id "$sel") || return 1
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domains/$domain_id/tls" || return 1
+    if [ "$json" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    printf '%s' "$PLAK_PANEL_JSON" | plak_panel_domains_tls_render
+}
+
+plak_panel_domains_tls_update() {
+    local sel="${1:-}"
+    [ -n "$sel" ] || { plak_ui_error "Usage: plak panel domains tls-update <domain> [--mode M] [--min-tls V] [--tls13 on|off] [--yes]"; return 1; }
+    shift
+    local mode="" min_tls="" tls13="" yes=0 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --mode)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --mode."; return 1; }
+                mode="$2"; shift 2 ;;
+            --mode=*) mode="${1#*=}"; shift 1 ;;
+            --min-tls)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --min-tls."; return 1; }
+                min_tls="$2"; shift 2 ;;
+            --min-tls=*|--min_tls=*) min_tls="${1#*=}"; shift 1 ;;
+            --tls13|--tls-1-3)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --tls13."; return 1; }
+                tls13="$2"; shift 2 ;;
+            --tls13=*|--tls-1-3=*) tls13="${1#*=}"; shift 1 ;;
+            --yes|-y) yes=1; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    mode=$(printf '%s' "$mode" | tr '[:upper:]' '[:lower:]')
+    tls13=$(printf '%s' "$tls13" | tr '[:upper:]' '[:lower:]')
+    case "$tls13" in
+        on|true|1) tls13="true" ;;
+        off|false|0) tls13="false" ;;
+        "") ;;
+        *) plak_ui_error "Invalid --tls13 '$tls13': use on or off."; return 1 ;;
+    esac
+    if [ -n "$mode" ]; then
+        case "$mode" in
+            off|flexible|full|strict) ;;
+            *) plak_ui_error "Invalid --mode '$mode': use off, flexible, full or strict."; return 1 ;;
+        esac
+    fi
+    if [ -n "$min_tls" ]; then
+        case "$min_tls" in
+            1.0|1.1|1.2|1.3) ;;
+            *) plak_ui_error "Invalid --min-tls '$min_tls': use 1.0, 1.1, 1.2 or 1.3."; return 1 ;;
+        esac
+    fi
+    if [ -z "$mode" ] && [ -z "$min_tls" ] && [ -z "$tls13" ]; then
+        plak_ui_error "No TLS setting given. Pass at least one of --mode/--min-tls/--tls13."
+        return 1
+    fi
+
+    local domain_id
+    domain_id=$(plak_panel_domains_resolve_id "$sel") || return 1
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domains/$domain_id/tls" || return 1
+    local current="$PLAK_PANEL_JSON"
+
+    # Preflight from the panel-reported capabilities: editability per
+    # area and plan availability. Refusals here write nothing.
+    local preflight
+    preflight=$(PLAK_TLS_CURRENT="$current" PLAK_TLS_MODE="$mode" PLAK_TLS_MIN="$min_tls" PLAK_TLS_13="$tls13" python3 -c '
+import json, os, sys
+doc = json.loads(os.environ["PLAK_TLS_CURRENT"])
+d = doc.get("data", doc)
+visitor = d.get("visitor") or {}
+origin = d.get("origin") or {}
+mode = os.environ.get("PLAK_TLS_MODE", "")
+min_tls = os.environ.get("PLAK_TLS_MIN", "")
+tls13 = os.environ.get("PLAK_TLS_13", "")
+visitor_needed = bool(min_tls or tls13)
+origin_needed = bool(mode)
+if visitor_needed and not visitor.get("can_edit"):
+    print("visitor-not-editable")
+    raise SystemExit(0)
+if origin_needed and not origin.get("can_edit"):
+    print("origin-not-editable")
+    raise SystemExit(0)
+supported = visitor.get("supported_min_tls_versions") or []
+if min_tls and min_tls not in supported:
+    print("min-tls-unavailable:" + ",".join(str(v) for v in supported))
+    raise SystemExit(0)
+if tls13 == "true" and not visitor.get("tls_1_3_supported"):
+    print("tls13-unavailable")
+    raise SystemExit(0)
+changes = []
+if min_tls and min_tls != str(visitor.get("min_tls_version")):
+    changes.append("min_tls_version %s -> %s" % (visitor.get("min_tls_version"), min_tls))
+else:
+    min_tls = ""
+if tls13 and (tls13 == "true") != bool(visitor.get("tls_1_3")):
+    changes.append("tls_1_3 %s -> %s" % ("on" if visitor.get("tls_1_3") else "off", "on" if tls13 == "true" else "off"))
+else:
+    tls13 = ""
+if mode and mode != str(origin.get("mode")):
+    changes.append("origin_mode %s -> %s" % (origin.get("mode"), mode))
+else:
+    mode = ""
+affected = (d.get("scope") or {}).get("affected_sites") or []
+print(json.dumps({"changes": changes, "mode": mode, "min_tls": min_tls, "tls13": tls13, "affected": len(affected)}))
+')
+    case "$preflight" in
+        visitor-not-editable)
+            plak_ui_error "Visitor TLS settings are not editable for this token/account (needs domains:tls-write scope + tls.edge grant + tls.write capability). Nothing was changed."
+            return 1
+            ;;
+        origin-not-editable)
+            plak_ui_error "The origin mode is not editable for this token/account (needs domains:tls-write scope + tls.origin grant + tls.write capability). Nothing was changed."
+            return 1
+            ;;
+        min-tls-unavailable:*)
+            plak_ui_error "Minimum TLS $min_tls is not available on this plan (supported: ${preflight#min-tls-unavailable:}). Nothing was changed."
+            return 1
+            ;;
+        tls13-unavailable)
+            plak_ui_error "TLS 1.3 is not available on this plan. Nothing was changed."
+            return 1
+            ;;
+    esac
+    local eff_mode eff_min eff_13 changes
+    eff_mode=$(printf '%s' "$preflight" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("mode", ""))')
+    eff_min=$(printf '%s' "$preflight" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("min_tls", ""))')
+    eff_13=$(printf '%s' "$preflight" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("tls13", ""))')
+    changes=$(printf '%s' "$preflight" | python3 -c 'import json, sys; print(", ".join(json.load(sys.stdin).get("changes", [])))')
+    local affected
+    affected=$(printf '%s' "$preflight" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("affected", 0))')
+    if [ -z "$changes" ]; then
+        if [ "$json" -eq 1 ]; then
+            printf '%s\n' "$current"
+        else
+            echo "TLS settings already match the requested values; nothing to change."
+            printf '%s' "$current" | plak_panel_domains_tls_render
+        fi
+        return 0
+    fi
+    plak_panel_write_confirm "Apply TLS changes to zone of domain #$domain_id ($changes)? This affects every hostname in the zone ($affected Plak site(s); other hosts possible)." "$yes" || return 1
+    local body
+    body=$(PLAK_T_MODE="$eff_mode" PLAK_T_MIN="$eff_min" PLAK_T_13="$eff_13" python3 -c '
+import json, os
+doc = {}
+if os.environ.get("PLAK_T_MIN"):
+    doc["min_tls_version"] = os.environ["PLAK_T_MIN"]
+if os.environ.get("PLAK_T_13"):
+    doc["tls_1_3"] = os.environ["PLAK_T_13"] == "true"
+if os.environ.get("PLAK_T_MODE"):
+    doc["origin_mode"] = os.environ["PLAK_T_MODE"]
+print(json.dumps(doc))
+')
+    plak_panel_domains_tls_write "/api/v1/domains/$domain_id/tls" "$body" || return 1
+    if [ "$json" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    echo "TLS settings updated (panel-confirmed effective values):"
+    printf '%s' "$PLAK_PANEL_JSON" | plak_panel_domains_tls_render
+}
+
+# --- Registrar: search/check/quote and domain requests (CLI-63) ----------
+# Search/check/quote never register. Creating a request never charges:
+# the account owner approves and pays in the browser (detail_url is the
+# panel review page, emitted only for the full owner presenter). The CLI
+# never approves, never sends a price/currency, and never calls the web
+# approval routes with the Bearer token.
+
+plak_panel_domains_registrar_help() {
+    cat <<'HELP'
+Usage:
+  plak panel domains registrar search --connection ID --q TERM [--limit N] [--json]
+  plak panel domains registrar check --connection ID --name DOMAIN [--name DOMAIN...] [--json]
+  plak panel domains registrar quote --connection ID --domain DOMAIN [--period N] [--json]
+  plak panel domains requests [--status S] [--connection ID] [--json]
+  plak panel domains request <uuid> [--wait SECS] [--poll SECS] [--json]
+  plak panel domains request-create --connection ID --domain DOMAIN [--period N] [--auto-renew]
+                                [--idempotency-key KEY] [--new] [--wait SECS] [--poll SECS] [--json]
+  plak panel domains request-withdraw <uuid> [--yes] [--json]
+
+--connection ID   Payer domain connection (numeric, from 'plak panel
+                  domains connections'). Always explicit for registrar
+                  operations: the CLI never guesses between connections.
+--q TERM          Search text for registrar search.
+--name DOMAIN     Domain to check (repeatable for check).
+--domain DOMAIN   Domain to quote/request.
+--period N        Registration period in years (1-10, default 1).
+--status S        Filter requests by status: pending_approval,
+                  approved, registering, registered, rejected,
+                  withdrawn, failed, manual_review.
+
+Creating a request re-checks availability and pricing authoritatively
+on the selected connection; the currency and quoted prices come from
+that connection's pricing, never from the CLI. The request stays
+pending_approval until the account owner reviews it in the browser
+(detail_url, owner view only). A lost response is resumed by re-running
+the same request-create command: the local record (separated by panel,
+user, account, connection, domain and period) reuses the same
+idempotency key, so the panel returns the same request instead of a
+second one. --new starts a separate request only after a terminal
+state. --yes only confirms a withdrawal; it never approves or buys.
+HELP
+}
+
+plak_panel_domains_registrar_render_rows() {
+    python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("(invalid registrar response)")
+    raise SystemExit(0)
+items = doc.get("data", doc) if isinstance(doc, dict) else doc
+if not isinstance(items, list) or not items:
+    print("(none)")
+    raise SystemExit(0)
+def money(cents, currency):
+    if cents is None:
+        return "-"
+    return "%.2f %s" % (cents / 100.0, currency or "?")
+print("%-34s %-10s %-10s %-24s %s" % ("NAME", "REGISTRABLE", "TIER", "FIRST YEAR / RENEWAL", "REASON"))
+for r in items:
+    if not isinstance(r, dict):
+        continue
+    print("%-34s %-10s %-10s %-24s %s" % (
+        str(r.get("name") or "")[:34], "yes" if r.get("registrable") else "no",
+        r.get("tier") or "-", money(r.get("registration_cents"), r.get("currency")) + " / " + money(r.get("renewal_cents"), r.get("currency")),
+        r.get("reason") or "-"))
+'
+}
+
+plak_panel_domains_registrar_money() {
+    python3 -c '
+import json, os, sys
+cents = os.environ.get("PLAK_M_CENTS", "")
+currency = os.environ.get("PLAK_M_CUR", "")
+if cents in ("", "null"):
+    print("-")
+else:
+    print("%.2f %s" % (int(cents) / 100.0, currency or "?"))
+'
+}
+
+plak_panel_domains_registrar_require_connection() {
+    local conn="${1:-}" sub="$2"
+    if [ -z "$conn" ]; then
+        plak_ui_error "Pass --connection ID explicitly for $sub (see 'plak panel domains connections'); the payer connection is never guessed."
+        return 1
+    fi
+    plak_panel_domains_connection_id "$conn"
+}
+
+plak_panel_domains_registrar_search() {
+    local conn="" q="" limit=10 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --connection)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --connection."; return 1; }
+                conn="$2"; shift 2 ;;
+            --connection=*) conn="${1#*=}"; shift 1 ;;
+            --q)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --q."; return 1; }
+                q="$2"; shift 2 ;;
+            --q=*) q="${1#*=}"; shift 1 ;;
+            --limit)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --limit."; return 1; }
+                limit="$2"; shift 2 ;;
+            --limit=*) limit="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    conn=$(plak_panel_domains_registrar_require_connection "$conn" "registrar search") || return 1
+    [ -n "$q" ] || { plak_ui_error "Missing --q <term>."; return 1; }
+    case "$limit" in ''|*[!0-9]*|0) plak_ui_error "Invalid --limit."; return 1 ;; esac
+    [ "$limit" -gt 20 ] && limit=20
+    local query
+    query=$(PLAK_Q_Q="$q" PLAK_Q_L="$limit" python3 -c 'import os, urllib.parse; print(urllib.parse.urlencode({"q": os.environ["PLAK_Q_Q"], "limit": os.environ["PLAK_Q_L"]}))')
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domain-connections/$conn/registrar/search?$query" || return 1
+    if [ "$json" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    echo "Registrar search on connection #$conn for '$q': (read-only, nothing is registered)"
+    printf '%s' "$PLAK_PANEL_JSON" | plak_panel_domains_registrar_render_rows
+}
+
+plak_panel_domains_registrar_check() {
+    local conn="" json=0
+    local names=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --connection)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --connection."; return 1; }
+                conn="$2"; shift 2 ;;
+            --connection=*) conn="${1#*=}"; shift 1 ;;
+            --name)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --name."; return 1; }
+                names+=("$2"); shift 2 ;;
+            --name=*) names+=("${1#*=}"); shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    conn=$(plak_panel_domains_registrar_require_connection "$conn" "registrar check") || return 1
+    [ "${#names[@]}" -gt 0 ] || { plak_ui_error "Pass at least one --name DOMAIN."; return 1; }
+    [ "${#names[@]}" -le 20 ] || { plak_ui_error "At most 20 names per check."; return 1; }
+    local body
+    body=$(printf '%s\n' "${names[@]}" | python3 -c 'import json, sys; print(json.dumps({"domains": [l.strip() for l in sys.stdin if l.strip()]}))')
+    plak_panel_write_call POST "/api/v1/domain-connections/$conn/registrar/check" "$body" || return 1
+    if [ "$json" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    echo "Registrar check on connection #$conn: (read-only, nothing is registered)"
+    printf '%s' "$PLAK_PANEL_JSON" | plak_panel_domains_registrar_render_rows
+}
+
+plak_panel_domains_registrar_quote() {
+    local conn="" domain="" period=1 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --connection)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --connection."; return 1; }
+                conn="$2"; shift 2 ;;
+            --connection=*) conn="${1#*=}"; shift 1 ;;
+            --domain)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --domain."; return 1; }
+                domain="$2"; shift 2 ;;
+            --domain=*) domain="${1#*=}"; shift 1 ;;
+            --period)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --period."; return 1; }
+                period="$2"; shift 2 ;;
+            --period=*) period="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    conn=$(plak_panel_domains_registrar_require_connection "$conn" "registrar quote") || return 1
+    [ -n "$domain" ] || { plak_ui_error "Missing --domain."; return 1; }
+    case "$period" in ''|*[!0-9]*) plak_ui_error "Invalid --period '$period': use 1..10 years."; return 1 ;; esac
+    [ "$period" -ge 1 ] && [ "$period" -le 10 ] || { plak_ui_error "Invalid --period '$period': use 1..10 years."; return 1; }
+    local body
+    body=$(PLAK_D="$domain" PLAK_Y="$period" python3 -c 'import json, os; print(json.dumps({"domain": os.environ["PLAK_D"], "years": int(os.environ["PLAK_Y"])}))')
+    plak_panel_write_call POST "/api/v1/domain-connections/$conn/registrar/quotes" "$body" || return 1
+    if [ "$json" -eq 1 ]; then
+        printf '%s\n' "$PLAK_PANEL_JSON"
+        return 0
+    fi
+    printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin).get("data", {})
+def money(cents):
+    return "-" if cents is None else "%.2f %s" % (cents / 100.0, d.get("currency") or "?")
+print("Quote for %s on this connection (%s year(s), tier %s):" % (
+    d.get("domain_name") or "?", d.get("period_years") or "?", d.get("tier") or "?"))
+print("  First year: %s" % money(d.get("first_year_cents")))
+print("  Renewal:    %s/year" % money(d.get("renewal_cents")))
+print("  Total:      %s" % money(d.get("total_cents")))
+if d.get("expires_at"):
+    print("  Quote expires: %s (creation always re-checks authoritatively)" % d["expires_at"])
+print("A quote never registers or charges anything.")
+'
+}
+
+# --- Local idempotency store for domain requests --------------------------
+# Separate from panel purchases: domain requests live per payer
+# connection and are resumed by re-running the same creation command.
+
+plak_panel_domain_requests_file() {
+    printf '%s\n' "${PLAK_HOME:-$HOME/.plak}/panel-domain-requests.json"
+}
+
+plak_panel_domain_requests_ensure() {
+    local file dir
+    file=$(plak_panel_domain_requests_file)
+    dir=$(dirname "$file")
+    mkdir -p "$dir" || return 1
+    chmod 700 "$dir" 2>/dev/null || true
+    if [ ! -f "$file" ]; then
+        printf '{"version":1,"requests":{}}\n' > "$file" || return 1
+    fi
+    chmod 600 "$file" 2>/dev/null || true
+}
+
+plak_panel_domain_request_fingerprint() {
+    PLAK_FP_PANEL="$1" PLAK_FP_USER="$2" PLAK_FP_ACCOUNT="$3" PLAK_FP_CONN="$4" \
+    PLAK_FP_DOMAIN="$5" PLAK_FP_YEARS="$6" PLAK_FP_AUTOR="$7" \
+    python3 -c '
+import hashlib, os
+values = [os.environ["PLAK_FP_PANEL"], os.environ["PLAK_FP_USER"], "account:" + os.environ["PLAK_FP_ACCOUNT"],
+          os.environ["PLAK_FP_CONN"], os.environ["PLAK_FP_DOMAIN"], os.environ["PLAK_FP_YEARS"], os.environ["PLAK_FP_AUTOR"]]
+print(hashlib.sha256("|".join(values).encode("utf-8")).hexdigest())
+'
+}
+
+plak_panel_domain_request_record() {
+    local fp="$1" file
+    file=$(plak_panel_domain_requests_file)
+    [ -f "$file" ] || return 0
+    PLAK_FILE="$file" PLAK_FP="$fp" python3 -c '
+import json, os, sys
+try:
+    with open(os.environ["PLAK_FILE"], encoding="utf-8") as fh:
+        doc = json.load(fh)
+except Exception as exc:
+    print("Cannot read %s: %s" % (os.environ["PLAK_FILE"], exc), file=sys.stderr)
+    sys.exit(2)
+rec = (doc.get("requests") or {}).get(os.environ["PLAK_FP"])
+if isinstance(rec, dict):
+    print(json.dumps(rec, sort_keys=True))
+'
+}
+
+plak_panel_domain_request_store() {
+    # Args: fp panel user account connection domain years auto_renew key request_id status currency new
+    local fp="$1" file
+    file=$(plak_panel_domain_requests_file)
+    plak_panel_domain_requests_ensure || return 1
+    PLAK_FILE="$file" PLAK_FP="$fp" PLAK_PANEL_URL="$2" PLAK_USER_ID="$3" PLAK_ACCOUNT_ID="$4" \
+    PLAK_CONN_ID="$5" PLAK_DOMAIN="$6" PLAK_YEARS="$7" PLAK_AUTOR="$8" PLAK_IDEM="$9" \
+    PLAK_REQ_ID="${10:-}" PLAK_STATUS="${11:-}" PLAK_CURRENCY="${12:-}" PLAK_NEW="${13:-0}" \
+    python3 -c '
+import datetime, json, os, tempfile
+path = os.environ["PLAK_FILE"]
+try:
+    with open(path, encoding="utf-8") as fh:
+        doc = json.load(fh)
+except FileNotFoundError:
+    doc = {"version": 1, "requests": {}}
+except Exception as exc:
+    import sys
+    print("Cannot read %s: %s" % (path, exc), file=sys.stderr)
+    raise SystemExit(1)
+requests = doc.setdefault("requests", {})
+fp = os.environ["PLAK_FP"]
+existing = requests.get(fp) if isinstance(requests.get(fp), dict) else {}
+fresh = os.environ.get("PLAK_NEW") == "1"
+now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+def field(name, fallback=None):
+    if fresh:
+        value = os.environ.get(name, "")
+        return value if value else fallback
+    value = os.environ.get(name, "")
+    return value if value else fallback
+def integer(name, fallback=None):
+    value = os.environ.get(name, "")
+    if not value:
+        return fallback
+    try:
+        return int(value)
+    except Exception:
+        return fallback
+record = {
+    "panel_url": field("PLAK_PANEL_URL", existing.get("panel_url")),
+    "user_id": field("PLAK_USER_ID", existing.get("user_id")),
+    "account_id": integer("PLAK_ACCOUNT_ID", existing.get("account_id")),
+    "connection_id": integer("PLAK_CONN_ID", existing.get("connection_id")),
+    "domain_name": field("PLAK_DOMAIN", existing.get("domain_name")),
+    "period_years": integer("PLAK_YEARS", existing.get("period_years")),
+    "auto_renew": field("PLAK_AUTOR", existing.get("auto_renew")),
+    "idempotency_key": field("PLAK_IDEM", existing.get("idempotency_key")),
+    "request_id": field("PLAK_REQ_ID", None if fresh else existing.get("request_id")),
+    "status": field("PLAK_STATUS", existing.get("status") or "submitting"),
+    "currency": field("PLAK_CURRENCY", existing.get("currency")),
+    "created_at": existing.get("created_at") if not fresh else now,
+    "updated_at": now,
+}
+if not record["created_at"]:
+    record["created_at"] = now
+requests[fp] = record
+fd, tmp = tempfile.mkstemp(prefix=".panel-domain-requests.", dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+'
+}
+
+plak_panel_domain_request_update_by_id() {
+    local request_id="$1" status="$2" currency="$3" file
+    file=$(plak_panel_domain_requests_file)
+    [ -f "$file" ] || return 0
+    PLAK_FILE="$file" PLAK_REQ_ID="$request_id" PLAK_STATUS="$status" PLAK_CURRENCY="$currency" \
+    PLAK_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}" python3 -c '
+import datetime, json, os, tempfile
+path = os.environ["PLAK_FILE"]
+try:
+    with open(path, encoding="utf-8") as fh:
+        doc = json.load(fh)
+except Exception:
+    raise SystemExit(0)
+changed = False
+now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+want_account = os.environ.get("PLAK_ACCOUNT_ID", "")
+for rec in (doc.get("requests") or {}).values():
+    if not isinstance(rec, dict) or str(rec.get("request_id")) != str(os.environ["PLAK_REQ_ID"]):
+        continue
+    rec_account = rec.get("account_id")
+    if want_account and ("" if rec_account in (None, "") else str(rec_account)) != want_account:
+        continue
+    if os.environ.get("PLAK_STATUS"):
+        rec["status"] = os.environ["PLAK_STATUS"]
+    if os.environ.get("PLAK_CURRENCY"):
+        rec["currency"] = os.environ["PLAK_CURRENCY"]
+    rec["updated_at"] = now
+    changed = True
+if not changed:
+    raise SystemExit(0)
+fd, tmp = tempfile.mkstemp(prefix=".panel-domain-requests.", dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+'
+}
+
+# Emit one request. Env: PLAK_DR_OBJ (presenter), PLAK_DR_JSON,
+# PLAK_DR_RESUMED, PLAK_DR_TIMED_OUT, PLAK_DR_MANUAL, PLAK_DR_UNKNOWN,
+# PLAK_DR_WAIT, PLAK_DR_POLL, PLAK_DR_PANEL, PLAK_DR_ACCOUNT.
+plak_panel_domains_request_emit() {
+    if [ "${PLAK_DR_JSON:-0}" = "1" ]; then
+        PLAK_DR_OBJ="${PLAK_DR_OBJ:-null}" PLAK_DR_RESUMED="${PLAK_DR_RESUMED:-0}" \
+        PLAK_DR_TIMED_OUT="${PLAK_DR_TIMED_OUT:-0}" PLAK_DR_MANUAL="${PLAK_DR_MANUAL:-0}" \
+        PLAK_DR_UNKNOWN="${PLAK_DR_UNKNOWN:-0}" PLAK_DR_WAIT="${PLAK_DR_WAIT:-0}" \
+        PLAK_DR_POLL="${PLAK_DR_POLL:-10}" PLAK_DR_PANEL="${PLAK_DR_PANEL:-}" \
+        PLAK_DR_ACCOUNT="${PLAK_DR_ACCOUNT:-}" python3 -c '
+import json, os
+try:
+    p = json.loads(os.environ.get("PLAK_DR_OBJ", "null"))
+except Exception:
+    p = {}
+if not isinstance(p, dict):
+    p = {}
+full = bool(p.get("own_request"))
+quoted = p.get("quoted") if isinstance(p.get("quoted"), dict) else {}
+approved = p.get("approved") if isinstance(p.get("approved"), dict) else None
+out = {
+    "request_id": p.get("id"),
+    "domain_name": p.get("domain_name"),
+    "status": p.get("status") or "unknown",
+    "period_years": p.get("period_years"),
+    "auto_renew": bool(p.get("auto_renew")),
+    "currency": p.get("currency"),
+    "quoted": quoted,
+    "connection_id": p.get("connection_id"),
+    "connection_name": p.get("connection_name"),
+    "created_at": p.get("created_at"),
+    "updated_at": p.get("updated_at"),
+    "resumed": os.environ.get("PLAK_DR_RESUMED") == "1",
+}
+if approved is not None:
+    out["approved"] = approved
+    out["price_changed"] = approved.get("total_cents") != quoted.get("total_cents")
+if full:
+    if "provider_registration_state" in p:
+        out["provider_registration_state"] = p.get("provider_registration_state")
+    if "provider_registration_id" in p:
+        out["provider_registration_id"] = p.get("provider_registration_id")
+    if p.get("last_error_code"):
+        out["last_error_code"] = p.get("last_error_code")
+    if os.environ.get("PLAK_DR_ACCOUNT") and p.get("id"):
+        out["detail_url"] = "%s/accounts/%s/domain-requests/%s" % (
+            os.environ.get("PLAK_DR_PANEL", "").rstrip("/"), os.environ["PLAK_DR_ACCOUNT"], p["id"])
+    else:
+        out["detail_url"] = None
+else:
+    out["detail_url"] = None
+if os.environ.get("PLAK_DR_ACCOUNT"):
+    out["account_id"] = int(os.environ["PLAK_DR_ACCOUNT"])
+if os.environ.get("PLAK_DR_TIMED_OUT") == "1":
+    out["timed_out"] = True
+if os.environ.get("PLAK_DR_MANUAL") == "1":
+    out["manual_review"] = True
+if os.environ.get("PLAK_DR_UNKNOWN") == "1":
+    out["unknown_status"] = True
+if out.get("timed_out") or out.get("manual_review") or out.get("unknown_status"):
+    suffix = (" --account " + os.environ["PLAK_DR_ACCOUNT"]) if os.environ.get("PLAK_DR_ACCOUNT") else ""
+    out["resume_command"] = "plak panel domains request %s --wait %s --poll %s%s" % (
+        p.get("id") or "", os.environ.get("PLAK_DR_WAIT", "0"), os.environ.get("PLAK_DR_POLL", "10"), suffix)
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+'
+        return 0
+    fi
+    PLAK_DR_OBJ="${PLAK_DR_OBJ:-null}" PLAK_DR_TIMED_OUT="${PLAK_DR_TIMED_OUT:-0}" \
+    PLAK_DR_WAIT="${PLAK_DR_WAIT:-0}" PLAK_DR_POLL="${PLAK_DR_POLL:-10}" \
+    PLAK_DR_PANEL="${PLAK_DR_PANEL:-}" PLAK_DR_ACCOUNT="${PLAK_DR_ACCOUNT:-}" python3 -c '
+import json, os
+try:
+    p = json.loads(os.environ.get("PLAK_DR_OBJ", "null"))
+except Exception:
+    p = {}
+if not isinstance(p, dict):
+    p = {}
+full = bool(p.get("own_request"))
+quoted = p.get("quoted") if isinstance(p.get("quoted"), dict) else {}
+approved = p.get("approved") if isinstance(p.get("approved"), dict) else None
+def money(cents):
+    if cents is None:
+        return "-"
+    return "%.2f %s" % (cents / 100.0, p.get("currency") or "?")
+status = p.get("status") or "unknown"
+print("Domain request %s for %s via connection #%s (%s)" % (
+    p.get("id") or "?", p.get("domain_name") or "?", p.get("connection_id") or "?",
+    p.get("connection_name") or "?"))
+print("Status: %s" % status)
+print("Period: %s year(s)%s; quoted total %s (first year %s, renewal %s/year)" % (
+    p.get("period_years") or "?", ", auto-renew" if p.get("auto_renew") else "",
+    money(quoted.get("total_cents")), money(quoted.get("first_year_cents")), money(quoted.get("renewal_cents"))))
+if approved is not None:
+    print("Approved total: %s (first year %s, renewal %s/year)" % (
+        money(approved.get("total_cents")), money(approved.get("first_year_cents")), money(approved.get("renewal_cents"))))
+    if approved.get("total_cents") != quoted.get("total_cents"):
+        print("Price changed at approval: quoted %s -> approved %s." % (
+            money(quoted.get("total_cents")), money(approved.get("total_cents"))))
+if full and p.get("last_error_code"):
+    print("Last error: %s" % p["last_error_code"])
+if full and p.get("provider_registration_id"):
+    print("Provider registration: %s" % p["provider_registration_id"])
+detail_url = None
+if full and os.environ.get("PLAK_DR_ACCOUNT") and p.get("id"):
+    detail_url = "%s/accounts/%s/domain-requests/%s" % (
+        os.environ.get("PLAK_DR_PANEL", "").rstrip("/"), os.environ["PLAK_DR_ACCOUNT"], p["id"])
+if detail_url and status in ("pending_approval", "approved", "registering", "manual_review"):
+    print("Review in the panel (owner browser): %s" % detail_url)
+notes = {
+    "pending_approval": "Pending owner review in the panel. No charge has been made; the owner approves or rejects it in the browser. The CLI cannot approve or pay.",
+    "approved": "Approved by the owner. Registration has not necessarily completed yet.",
+    "registering": "Registration is in progress at the provider.",
+    "registered": "Registered. The zone can now be claimed with plak panel domains add/zones.",
+    "rejected": "Rejected by the owner. Terminal; the name is free on this connection again.",
+    "withdrawn": "Withdrawn by the requester. Terminal; no charge was made.",
+    "failed": "Registration failed. Terminal; check the panel before trying the name again.",
+    "manual_review": "Manual review is required in the panel. Do not create another request for this name until it is resolved.",
+}
+if status in notes:
+    print(notes[status])
+else:
+    print("Unknown status; check the panel instead of assuming an outcome.")
+if os.environ.get("PLAK_DR_TIMED_OUT") == "1":
+    suffix = (" --account " + os.environ["PLAK_DR_ACCOUNT"]) if os.environ.get("PLAK_DR_ACCOUNT") else ""
+    print("Still not terminal after the wait. Resume with 'plak panel domains request %s --wait %s --poll %s%s'." % (
+        p.get("id") or "", os.environ.get("PLAK_DR_WAIT", "0"), os.environ.get("PLAK_DR_POLL", "10"), suffix))
+'
+}
+
+plak_panel_domains_request_write() {
+    # METHOD PATH BODY — enriches registrar/request errors. The caller
+    # owns idempotency: nothing here retries automatically.
+    local method="$1" path="$2" body="${3:-}"
+    if plak_panel_write_call "$method" "$path" "$body"; then
+        return 0
+    fi
+    local code
+    code=$(plak_connect_json_get "$PLAK_HTTP_BODY" "code")
+    if [ "${PLAK_HTTP_CURL_EXIT:-0}" != "0" ]; then
+        plak_ui_error "The request outcome is uncertain (transport failure after sending). Re-run the same command: it reuses the stored idempotency key, so the panel returns the same request instead of creating a second one. Or check 'plak panel domains requests' first."
+        return 1
+    fi
+    case "$code" in
+        domain.request_conflict)
+            plak_ui_error "That idempotency key was already used with different request details. Use a different --idempotency-key (or --new after a terminal state) and inspect 'plak panel domains requests'."
+            ;;
+        domain.request_already_active)
+            plak_ui_error "An active request already exists for this name on this connection. See 'plak panel domains requests --connection ${PLAK_DR_CONN:-?}' instead of creating another."
+            ;;
+        domain.request_not_withdrawable)
+            plak_ui_error "Only a request pending approval can be withdrawn. This one is already decided or terminal."
+            ;;
+        domain.request_not_permitted)
+            plak_ui_error "This token/account cannot request or withdraw domain purchases on that connection (needs the domains:requests scope plus the domainRequests.create/withdrawOwn grant). Nothing was charged."
+            ;;
+        domain.registrar_premium_unsupported)
+            plak_ui_error "Premium domains are not supported through the Registrar API yet. Nothing was requested."
+            ;;
+        domain.registrar_unavailable|domain.registrar_extension_unsupported|domain.registrar_extension_disallows)
+            plak_ui_error "This name is not registrable through the API on this connection. Nothing was requested."
+            ;;
+        domain.registrar_check_failed)
+            plak_ui_error "The provider could not confirm availability/pricing. Re-run registrar check/quote before retrying."
+            ;;
+        domain.connection_capability_missing)
+            plak_ui_error "This connection lacks the registrar capability needed. Reconnect granting registrar.read/registrar.write ('plak panel domains connect --capability registrar.read --capability registrar.write') and retry."
+            ;;
+        domain.authorization_expired)
+            plak_ui_error "The provider authorization expired. Reconnect with 'plak panel domains connect' and retry."
+            ;;
+        domain.provider_rate_limited)
+            plak_ui_error "Rate limited by the provider${PLAK_HTTP_RETRY_AFTER:+ (retry after ${PLAK_HTTP_RETRY_AFTER}s)}. Re-check availability before retrying."
+            ;;
+    esac
+    case "${PLAK_HTTP_STATUS:-}" in
+        429) [ -n "$code" ] || plak_ui_error "Rate limited${PLAK_HTTP_RETRY_AFTER:+ (retry after ${PLAK_HTTP_RETRY_AFTER}s)}." ;;
+        502|503) [ -n "$code" ] || plak_ui_error "The panel/provider could not confirm this operation (HTTP $PLAK_HTTP_STATUS). Re-read the request state with 'plak panel domains requests' before retrying." ;;
+    esac
+    return 1
+}
+
+plak_panel_domains_request_fetch() {
+    local uuid="$1"
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/domain-requests/$uuid" || return 1
+    PLAK_DR_OBJ=$(printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+    data = doc.get("data", doc)
+    print(json.dumps(data if isinstance(data, dict) else {}, sort_keys=True))
+except Exception:
+    print("{}")
+')
+}
+
+plak_panel_domains_request_poll() {
+    local uuid="$1" wait_secs="$2" poll_secs="$3"
+    local elapsed=0 status=""
+    PLAK_DR_TIMED_OUT=0; PLAK_DR_MANUAL=0; PLAK_DR_UNKNOWN=0
+    while :; do
+        status=$(printf '%s' "${PLAK_DR_OBJ:-null}" | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("status") or "")
+except Exception:
+    print("")
+')
+        case "$status" in
+            registered|rejected|withdrawn)
+                local cur_status cur_currency
+                cur_status=$(printf '%s' "${PLAK_DR_OBJ:-null}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("status") or "")')
+                cur_currency=$(printf '%s' "${PLAK_DR_OBJ:-null}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("currency") or "")')
+                plak_panel_domain_request_update_by_id "$uuid" "$cur_status" "$cur_currency"
+                return 0
+                ;;
+            failed)
+                local cur_status cur_currency
+                cur_status=$(printf '%s' "${PLAK_DR_OBJ:-null}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("status") or "")')
+                cur_currency=$(printf '%s' "${PLAK_DR_OBJ:-null}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("currency") or "")')
+                plak_panel_domain_request_update_by_id "$uuid" "$cur_status" "$cur_currency"
+                return 1
+                ;;
+            manual_review)
+                PLAK_DR_MANUAL=1
+                return 3
+                ;;
+            pending_approval|approved|registering|"")
+                ;;
+            *)
+                PLAK_DR_UNKNOWN=1
+                return 3
+                ;;
+        esac
+        if [ "$elapsed" -ge "$wait_secs" ]; then
+            PLAK_DR_TIMED_OUT=1
+            return 3
+        fi
+        sleep "$poll_secs"
+        elapsed=$((elapsed + poll_secs))
+        plak_panel_domains_request_fetch "$uuid" || return 1
+    done
+}
+
+plak_panel_domains_requests_list() {
+    local status="" conn="" json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --status)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --status."; return 1; }
+                status="$2"; shift 2 ;;
+            --status=*) status="${1#*=}"; shift 1 ;;
+            --connection)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --connection."; return 1; }
+                conn="$2"; shift 2 ;;
+            --connection=*) conn="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    if [ -n "$status" ]; then
+        case "$status" in
+            pending_approval|approved|registering|registered|rejected|withdrawn|failed|manual_review) ;;
+            *) plak_ui_error "Invalid --status '$status'."; return 1 ;;
+        esac
+    fi
+    if [ -n "$conn" ]; then
+        conn=$(plak_panel_domains_connection_id "$conn") || return 1
+    fi
+    local url="$PLAK_PANEL_URL_OUT/api/v1/domain-requests"
+    [ -n "$status" ] && url="$url?status=$status"
+    plak_panel_get "$url" || return 1
+    if [ "$json" -eq 1 ]; then
+        if [ -z "$conn" ]; then
+            printf '%s\n' "$PLAK_PANEL_JSON"
+        else
+            printf '%s' "$PLAK_PANEL_JSON" | PLAK_REQ_CONN="$conn" python3 -c '
+import json, os, sys
+conn = os.environ["PLAK_REQ_CONN"]
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("[]")
+    raise SystemExit(0)
+items = [r for r in (doc.get("data") or []) if str(r.get("connection_id")) == conn]
+print(json.dumps({"data": items}, sort_keys=True))
+'
+        fi
+        return 0
+    fi
+    printf '%s' "$PLAK_PANEL_JSON" | PLAK_REQ_CONN="$conn" python3 -c '
+import json, os, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("(invalid requests response)")
+    raise SystemExit(0)
+items = doc.get("data", []) if isinstance(doc, dict) else []
+conn = os.environ.get("PLAK_REQ_CONN", "")
+if conn:
+    items = [r for r in items if str(r.get("connection_id")) == conn]
+if not items:
+    print("No domain requests in this account.")
+    raise SystemExit(0)
+def money(cents, currency):
+    return "-" if cents is None else "%.2f %s" % (cents / 100.0, currency or "?")
+print("%-38s %-24s %-18s %-22s %-26s %s" % ("REQUEST ID", "DOMAIN", "STATUS", "CONNECTION", "TOTAL", "CREATED"))
+for r in items:
+    if not isinstance(r, dict):
+        continue
+    quoted = r.get("quoted") if isinstance(r.get("quoted"), dict) else {}
+    conn_text = r.get("connection_name") or ("#%s" % r.get("connection_id")) if r.get("connection_id") is not None else "-"
+    print("%-38s %-24s %-18s %-22s %-26s %s" % (
+        str(r.get("id") or "?")[:38], str(r.get("domain_name") or "")[:24], r.get("status") or "?",
+        str(conn_text)[:22], money(quoted.get("total_cents"), r.get("currency")),
+        str(r.get("created_at") or "-")[:19]))
+'
+}
+
+plak_panel_domains_request_show() {
+    local uuid="${1:-}"
+    [ -n "$uuid" ] || { plak_ui_error "Usage: plak panel domains request <uuid> [--wait SECS] [--poll SECS] [--json]"; return 1; }
+    shift
+    local wait_secs=0 poll_secs=10 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --wait)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --wait."; return 1; }
+                wait_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --poll."; return 1; }
+                poll_secs="$2"; shift 2 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    case "$uuid" in *[!A-Za-z0-9_-]*) plak_ui_error "Invalid request id '$uuid'."; return 1 ;; esac
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    plak_panel_domains_request_fetch "$uuid" || return 1
+    local cur_status cur_currency
+    cur_status=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("status") or "")')
+    cur_currency=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("currency") or "")')
+    plak_panel_domain_request_update_by_id "$uuid" "$cur_status" "$cur_currency"
+    local rc=0
+    if [ "$wait_secs" -gt 0 ]; then
+        plak_panel_domains_request_poll "$uuid" "$wait_secs" "$poll_secs" || rc=$?
+    else
+        PLAK_DR_TIMED_OUT=0; PLAK_DR_MANUAL=0; PLAK_DR_UNKNOWN=0
+    fi
+    PLAK_DR_JSON="$json" PLAK_DR_RESUMED=0 PLAK_DR_WAIT="$wait_secs" PLAK_DR_POLL="$poll_secs" \
+    PLAK_DR_PANEL="$PLAK_PANEL_URL_OUT" PLAK_DR_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" \
+    plak_panel_domains_request_emit
+    return "$rc"
+}
+
+plak_panel_domains_request_create() {
+    local conn="" domain="" period=1 auto_renew=0 idem_flag="" new=0 wait_secs=0 poll_secs=10 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --connection)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --connection."; return 1; }
+                conn="$2"; shift 2 ;;
+            --connection=*) conn="${1#*=}"; shift 1 ;;
+            --domain)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --domain."; return 1; }
+                domain="$2"; shift 2 ;;
+            --domain=*) domain="${1#*=}"; shift 1 ;;
+            --period)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --period."; return 1; }
+                period="$2"; shift 2 ;;
+            --period=*) period="${1#*=}"; shift 1 ;;
+            --auto-renew) auto_renew=1; shift 1 ;;
+            --no-auto-renew) auto_renew=0; shift 1 ;;
+            --idempotency-key)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --idempotency-key."; return 1; }
+                idem_flag="$2"; shift 2 ;;
+            --idempotency-key=*) idem_flag="${1#*=}"; shift 1 ;;
+            --new) new=1; shift 1 ;;
+            --wait)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --wait."; return 1; }
+                wait_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --poll."; return 1; }
+                poll_secs="$2"; shift 2 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    conn=$(plak_panel_domains_registrar_require_connection "$conn" "request-create") || return 1
+    [ -n "$domain" ] || { plak_ui_error "Missing --domain."; return 1; }
+    domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+    domain="${domain%.}"
+    if ! [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || [ "${#domain}" -gt 253 ]; then
+        plak_ui_error "Invalid --domain '$domain': use a plain domain like tienda.example."
+        return 1
+    fi
+    case "$period" in ''|*[!0-9]*) plak_ui_error "Invalid --period '$period': use 1..10 years."; return 1 ;; esac
+    [ "$period" -ge 1 ] && [ "$period" -le 10 ] || { plak_ui_error "Invalid --period '$period': use 1..10 years."; return 1; }
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    if [ -n "$idem_flag" ] && [ "${#idem_flag}" -gt 128 ]; then
+        plak_ui_error "Invalid --idempotency-key: maximum 128 characters."
+        return 1
+    fi
+
+    local user_id
+    user_id=$(plak_connect_json_get "$PLAK_SAVED_USER_JSON" "id" 2>/dev/null) || user_id=""
+    [ -n "$user_id" ] || user_id="0"
+    local fp
+    fp=$(plak_panel_domain_request_fingerprint "$PLAK_PANEL_URL_OUT" "$user_id" "$PLAK_PANEL_ACCOUNT_ID" "$conn" "$domain" "$period" "$auto_renew") || return 1
+    local existing=""
+    if ! existing=$(plak_panel_domain_request_record "$fp"); then
+        plak_ui_error "Cannot read the local domain request state. Refusing to create a request; repair or remove '$(plak_panel_domain_requests_file)'."
+        return 1
+    fi
+    local ex_key="" ex_id="" ex_status=""
+    if [ -n "$existing" ]; then
+        ex_key=$(plak_connect_json_get "$existing" "idempotency_key")
+        ex_id=$(plak_connect_json_get "$existing" "request_id")
+        ex_status=$(plak_connect_json_get "$existing" "status")
+    fi
+    if [ -n "$idem_flag" ] && [ -n "$ex_id" ] && [ "$idem_flag" != "$ex_key" ]; then
+        plak_ui_error "A different --idempotency-key was given, but request $ex_id already exists for these terms. Re-running without --idempotency-key resumes it; use --new only after a terminal state."
+        return 1
+    fi
+
+    local start_new=0
+    if [ -n "$ex_id" ]; then
+        case "$ex_status" in
+            registered|rejected|withdrawn|failed|manual_review)
+                if [ "$new" -ne 1 ]; then
+                    plak_ui_error "Existing domain request $ex_id for $domain on connection #$conn is '$ex_status' (terminal for this CLI). Use --new to start a separate request, or inspect 'plak panel domains request $ex_id --account $PLAK_PANEL_ACCOUNT_ID'."
+                    return 1
+                fi
+                start_new=1
+                ;;
+            *)
+                # Resume the existing request in place: GET only, no POST.
+                plak_panel_domains_request_fetch "$ex_id" || return 1
+                local cur_status cur_currency
+                cur_status=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("status") or "")')
+                cur_currency=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("currency") or "")')
+                plak_panel_domain_request_update_by_id "$ex_id" "$cur_status" "$cur_currency"
+                local rc=0
+                PLAK_DR_TIMED_OUT=0; PLAK_DR_MANUAL=0; PLAK_DR_UNKNOWN=0
+                if [ "$wait_secs" -gt 0 ]; then
+                    plak_panel_domains_request_poll "$ex_id" "$wait_secs" "$poll_secs" || rc=$?
+                fi
+                PLAK_DR_JSON="$json" PLAK_DR_RESUMED=1 PLAK_DR_WAIT="$wait_secs" PLAK_DR_POLL="$poll_secs" \
+                PLAK_DR_PANEL="$PLAK_PANEL_URL_OUT" PLAK_DR_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" \
+                plak_panel_domains_request_emit
+                return "$rc"
+                ;;
+        esac
+    fi
+
+    local key=""
+    if [ -n "$idem_flag" ]; then
+        key="$idem_flag"
+    elif [ -n "$ex_key" ] && [ "$start_new" -eq 0 ]; then
+        key="$ex_key"
+    else
+        key=$(python3 -c 'import uuid; print("plak-cli-" + uuid.uuid4().hex)')
+    fi
+    # Persist the key BEFORE the POST so a lost response retries with the
+    # same key and the panel replays the same request.
+    plak_panel_domain_request_store "$fp" "$PLAK_PANEL_URL_OUT" "$user_id" "$PLAK_PANEL_ACCOUNT_ID" \
+        "$conn" "$domain" "$period" "$auto_renew" "$key" "" "submitting" "" "$start_new" || return 1
+    local body
+    body=$(PLAK_CONN="$conn" PLAK_D="$domain" PLAK_Y="$period" PLAK_A="$auto_renew" PLAK_K="$key" python3 -c '
+import json, os
+print(json.dumps({
+    "connection_id": int(os.environ["PLAK_CONN"]),
+    "domain": os.environ["PLAK_D"],
+    "years": int(os.environ["PLAK_Y"]),
+    "auto_renew": os.environ["PLAK_A"] == "1",
+    "idempotency_key": os.environ["PLAK_K"],
+}))
+')
+    PLAK_DR_CONN="$conn"
+    if ! plak_panel_domains_request_write POST "/api/v1/domain-requests" "$body"; then
+        plak_ui_error "No request id was confirmed. Re-run the same command to resume with the stored idempotency key; do not invent a new key."
+        return 1
+    fi
+    local replayed=0
+    [ "$PLAK_HTTP_STATUS" = "200" ] && replayed=1
+    PLAK_DR_OBJ=$(printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+    data = doc.get("data", doc)
+    print(json.dumps(data if isinstance(data, dict) else {}, sort_keys=True))
+except Exception:
+    print("{}")
+')
+    local new_id new_status new_currency
+    new_id=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("id") or "")')
+    new_status=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("status") or "")')
+    new_currency=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("currency") or "")')
+    [ -n "$new_id" ] || { plak_ui_error "Invalid domain request response."; return 1; }
+    plak_panel_domain_request_store "$fp" "$PLAK_PANEL_URL_OUT" "$user_id" "$PLAK_PANEL_ACCOUNT_ID" \
+        "$conn" "$domain" "$period" "$auto_renew" "$key" "$new_id" "$new_status" "$new_currency" 0 || return 1
+    local rc=0
+    PLAK_DR_TIMED_OUT=0; PLAK_DR_MANUAL=0; PLAK_DR_UNKNOWN=0
+    if [ "$wait_secs" -gt 0 ]; then
+        plak_panel_domains_request_poll "$new_id" "$wait_secs" "$poll_secs" || rc=$?
+    fi
+    PLAK_DR_JSON="$json" PLAK_DR_RESUMED="$replayed" PLAK_DR_WAIT="$wait_secs" PLAK_DR_POLL="$poll_secs" \
+    PLAK_DR_PANEL="$PLAK_PANEL_URL_OUT" PLAK_DR_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" \
+    plak_panel_domains_request_emit
+    return "$rc"
+}
+
+plak_panel_domains_request_withdraw() {
+    local uuid="${1:-}"
+    [ -n "$uuid" ] || { plak_ui_error "Usage: plak panel domains request-withdraw <uuid> [--yes] [--json]"; return 1; }
+    shift
+    local yes=0 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes|-y) yes=1; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            *) plak_ui_error "Unknown flag: $1"; return 1 ;;
+        esac
+    done
+    case "$uuid" in *[!A-Za-z0-9_-]*|"") plak_ui_error "Invalid request id '$uuid'."; return 1 ;; esac
+    plak_panel_domains_request_fetch "$uuid" || return 1
+    local dname status
+    dname=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("domain_name") or "")')
+    status=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("status") or "")')
+    if [ "$status" != "pending_approval" ]; then
+        plak_ui_error "Request $uuid is '$status'; only a request pending approval can be withdrawn. Nothing was withdrawn."
+        return 1
+    fi
+    plak_panel_write_confirm "Withdraw domain request $uuid for ${dname:-?}? No charge was made; this frees the name on its connection." "$yes" || return 1
+    plak_panel_domains_request_write DELETE "/api/v1/domain-requests/$uuid" "" || return 1
+    PLAK_DR_OBJ=$(printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+    data = doc.get("data", doc)
+    print(json.dumps(data if isinstance(data, dict) else {}, sort_keys=True))
+except Exception:
+    print("{}")
+')
+    local new_status new_currency
+    new_status=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("status") or "")')
+    new_currency=$(printf '%s' "$PLAK_DR_OBJ" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("currency") or "")')
+    plak_panel_domain_request_update_by_id "$uuid" "$new_status" "$new_currency"
+    PLAK_DR_TIMED_OUT=0; PLAK_DR_MANUAL=0; PLAK_DR_UNKNOWN=0
+    PLAK_DR_JSON="$json" PLAK_DR_RESUMED=0 PLAK_DR_WAIT=0 PLAK_DR_POLL=10 \
+    PLAK_DR_PANEL="$PLAK_PANEL_URL_OUT" PLAK_DR_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" \
+    plak_panel_domains_request_emit
+}
+
+plak_panel_domains_registrar() {
+    local verb="${1:-help}"
+    [ $# -gt 0 ] && shift
+    case "$verb" in
+        help|--help|-h)
+            plak_panel_domains_registrar_help
+            return 0
+            ;;
+        search) plak_panel_domains_registrar_search "$@" ;;
+        check) plak_panel_domains_registrar_check "$@" ;;
+        quote) plak_panel_domains_registrar_quote "$@" ;;
+        *)
+            plak_ui_error "Unknown registrar action '$verb'"
+            plak_panel_domains_registrar_help
+            return 1
+            ;;
+    esac
+}
+
+plak_panel_domains() {
+    local sub="${1:-help}"
+    [ $# -gt 0 ] && shift
+    case "$sub" in
+        help|--help|-h)
+            plak_panel_domains_help
+            return 0
+            ;;
+        connect|connections|authorization|zones|list|show|add|dns|tls|tls-update|registrar|requests|request|request-create|request-withdraw)
+            ;;
+        *)
+            plak_ui_error "Unknown domains action '$sub'"
+            plak_panel_domains_help
+            return 1
+            ;;
+    esac
+    case "${1:-}" in
+        help|--help|-h)
+            plak_panel_domains_help
+            return 0
+            ;;
+    esac
+    plak_panel_require_connection "$@" || return 1
+    plak_panel_domains_require_account || return 1
+    case "$sub" in
+        connect) plak_panel_domains_connect "$@" ;;
+        connections) plak_panel_domains_connections "$@" ;;
+        authorization) plak_panel_domains_authorization "$@" ;;
+        zones) plak_panel_domains_zones "$@" ;;
+        list) plak_panel_domains_list "$@" ;;
+        show) plak_panel_domains_show "$@" ;;
+        add) plak_panel_domains_add "$@" ;;
+        dns) plak_panel_domains_dns "$@" ;;
+        tls) plak_panel_domains_tls_show "$@" ;;
+        tls-update) plak_panel_domains_tls_update "$@" ;;
+        registrar) plak_panel_domains_registrar "$@" ;;
+        requests) plak_panel_domains_requests_list "$@" ;;
+        request) plak_panel_domains_request_show "$@" ;;
+        request-create) plak_panel_domains_request_create "$@" ;;
+        request-withdraw) plak_panel_domains_request_withdraw "$@" ;;
     esac
 }
 
@@ -12670,6 +15648,12 @@ Usage:
     dns-list                         dns-add --type T --name N --content C [--ttl N]
     dns-update <record> --type T --name N --content C [--ttl N]
     dns-del <record> [--yes]
+
+  HTTPS / origin certificate (panel-managed ACME lineage):
+    site-https                       Show DNS, edge coverage and origin certificate
+    site-https-issue [--renew] [--wildcard] [--wait S] [--poll S]
+    site-https-operation <id> [--wait S] [--poll S]
+    (zone TLS settings: plak panel domains tls / tls-update)
 
   HTTP auth users (remote):
     authuser-list                    authuser-add --name N --password P [--path /]
@@ -12952,6 +15936,9 @@ plak_panel_infra() {
         dns-del) plak_panel_infra_yes "$@"; plak_panel_infra_crud dns del ${INF_ARGS[@]+"${INF_ARGS[@]}"} ;;
         authuser-add) plak_panel_infra_add auth-users "$@" ;;
         authuser-del) plak_panel_infra_yes "$@"; plak_panel_infra_crud auth-users del ${INF_ARGS[@]+"${INF_ARGS[@]}"} ;;
+        site-https|site-https-issue|site-https-operation)
+            plak_panel_infra_https "$sub" ${INF_ARGS[@]+"${INF_ARGS[@]}"}
+            ;;
         cache-info|cache-enable|cache-disable|cache-flush|cache-opcache-refresh)
             plak_panel_infra_yes "$@"
             plak_panel_infra_cache "${sub#cache-}"
@@ -12974,6 +15961,385 @@ p = {"type": os.environ["PLAK_T"], "name": os.environ["PLAK_N"], "content": os.e
 if os.environ.get("PLAK_TT"):
     p["ttl"] = int(os.environ["PLAK_TT"])
 print(json.dumps(p))'
+}
+
+# --- HTTPS / origin certificate (CLI-62) ------------------------------------
+# GET /sites/{id}/https and /https/operations/{id} (personal or account).
+# The panel issues the ACME DNS-01 lineage, installs and renews it; this
+# CLI never sends key material and never creates challenge TXT records by
+# itself. Edge coverage is panel-reported (dns_publication.edge_covered),
+# never deduced locally.
+
+plak_panel_infra_https_render() {
+    PLAK_HTTPS_SEL="${PLAK_HTTPS_SEL:-}" PLAK_HTTPS_SITE_ID="${PLAK_HTTPS_SITE_ID:-}" \
+    PLAK_HTTPS_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" python3 -c '
+import datetime, json, os, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("(invalid HTTPS response)")
+    raise SystemExit(0)
+if isinstance(d, dict) and isinstance(d.get("data"), dict):
+    d = d["data"]
+if not isinstance(d, dict):
+    d = {}
+sel = os.environ.get("PLAK_HTTPS_SEL", "")
+suffix = (" --account " + os.environ["PLAK_HTTPS_ACCOUNT"]) if os.environ.get("PLAK_HTTPS_ACCOUNT") else ""
+def cmd(name, extra=""):
+    return "plak panel %s %s%s%s" % (name, sel, extra, suffix)
+hostname = d.get("hostname") or sel or "?"
+print("HTTPS for %s (site #%s)" % (hostname, os.environ.get("PLAK_HTTPS_SITE_ID") or sel))
+pub = d.get("dns_publication") if isinstance(d.get("dns_publication"), dict) else None
+if pub:
+    rec = pub.get("record") if isinstance(pub.get("record"), dict) else {}
+    desired = pub.get("desired") if isinstance(pub.get("desired"), dict) else {}
+    print("DNS publication: %s; edge covered (panel): %s" % (
+        pub.get("status") or "?", "yes" if pub.get("edge_covered") else "no"))
+    if rec:
+        print("  Record: %s %s -> %s%s" % (rec.get("type") or "?", rec.get("relative_name") or rec.get("name") or "?",
+              rec.get("content") or "-", " (proxied)" if rec.get("proxied") else ""))
+    if desired.get("content"):
+        print("  Desired: %s %s -> %s%s" % (desired.get("type") or "A", desired.get("name") or "@",
+              desired.get("content"), " (proxied)" if desired.get("proxied") else ""))
+    if rec and not rec.get("proxied"):
+        print("  Visitors reach the origin directly (DNS-only): zone edge TLS does not terminate this hostname; the origin certificate serves HTTPS.")
+    elif desired.get("proxied") and not pub.get("edge_covered"):
+        print("  The record is proxied but edge coverage is not confirmed by the panel for this hostname yet; visitors may not get a valid edge certificate.")
+    elif pub.get("edge_covered"):
+        print("  Edge coverage confirmed by the panel.")
+else:
+    print("DNS publication: none tracked for this site (no claimed zone covers it in the panel).")
+cert = d.get("certificate") if isinstance(d.get("certificate"), dict) else None
+if cert:
+    wild = " (wildcard)" if d.get("wildcard") else ""
+    expires = cert.get("expires_at") or "-"
+    days = None
+    if cert.get("expires_at"):
+        try:
+            exp = datetime.datetime.fromisoformat(str(cert["expires_at"]).replace("Z", "+00:00"))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=datetime.timezone.utc)
+            days = (exp - datetime.datetime.now(datetime.timezone.utc)).days
+        except Exception:
+            days = None
+    print("Origin certificate: %s%s, expires %s%s" % (
+        cert.get("status") or "?", wild, expires, (" (in %d days)" % days) if days is not None else ""))
+else:
+    print("Origin certificate: none issued yet.")
+op = d.get("operation") if isinstance(d.get("operation"), dict) else None
+if op:
+    print("Operation: %s %s (id %s)%s" % (op.get("action") or "?", op.get("status") or "?",
+          op.get("id") or "?", (" [error: %s]" % op["error_code"]) if op.get("error_code") else ""))
+needs_reconnect = bool(d.get("needs_reconnect")) or (cert or {}).get("status") == "reconnect_required" or (op or {}).get("status") == "reconnect_required"
+print("Can issue/renew with this token: %s" % ("yes" if d.get("can_issue") else "no"))
+hints = {
+    "authorization_revoked": "Reconnect the provider account (plak panel domains connect), then retry issuance.",
+    "authorization_expired": "Reconnect the provider account (plak panel domains connect), then retry issuance.",
+    "acme_issuance_failed": "ACME issuance failed; retry after checking DNS propagation in the zone.",
+    "origin_install_failed": "Installing the certificate on the server failed; retry, and check the panel if it repeats.",
+    "origin_activation_failed": "Activating the certificate failed; retry, and check the panel if it repeats.",
+    "origin_verification_failed": "The served certificate did not verify; retry after DNS/origin propagation.",
+    "capability_missing": "Reconnect the provider granting dns.write (plak panel domains connect --capability dns.read --capability dns.write), then retry.",
+}
+if needs_reconnect:
+    print("Reconnect required: the provider authorization can no longer renew this certificate.")
+    print("Next: reconnect with plak panel domains connect, then renew with: %s --renew" % cmd("site-https-issue"))
+elif op and op.get("status") in ("queued", "issuing", "installing", "verifying"):
+    print("Next: follow the same operation (no new issuance): %s --wait 600" % cmd("site-https-operation", " " + str(op.get("id") or "")))
+elif op and op.get("status") == "failed":
+    hint = hints.get(op.get("error_code") or "", "Retry issuance on the existing site operation.")
+    print("Next: %s Request a new attempt: %s" % (hint, cmd("site-https-issue")))
+elif cert and cert.get("status") == "active":
+    try:
+        exp = datetime.datetime.fromisoformat(str(cert.get("expires_at") or "").replace("Z", "+00:00"))
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=datetime.timezone.utc)
+        if (exp - datetime.datetime.now(datetime.timezone.utc)).days <= 30:
+            print("Next: this certificate expires soon; renew it: %s --renew" % cmd("site-https-issue"))
+    except Exception:
+        pass
+elif not cert:
+    if d.get("can_issue"):
+        print("Next: issue the origin certificate: %s" % cmd("site-https-issue"))
+    else:
+        print("Next: issuing needs sites:write + certificates.create (and domains.publish for placement); ask the account owner to review access.")
+'
+}
+
+plak_panel_infra_https_fetch() {
+    local site_id="$1" op_id="${2:-}"
+    local url="$PLAK_PANEL_URL_OUT/api/v1/sites/$site_id/https"
+    [ -n "$op_id" ] && url="$url/operations/$op_id"
+    plak_panel_get "$url" || return 1
+    PLAK_HTTPS_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+    data = doc.get("data", doc)
+    print(json.dumps(data if isinstance(data, dict) else {}, sort_keys=True))
+except Exception:
+    print("{}")
+')
+    PLAK_HTTPS_OP_ID=$(printf '%s' "$PLAK_HTTPS_JSON" | python3 -c 'import json, sys; print((json.load(sys.stdin).get("operation") or {}).get("id") or "")')
+}
+
+plak_panel_infra_https_op_status() {
+    local doc="${PLAK_HTTPS_JSON:-}"
+    [ -n "$doc" ] || doc="{}"
+    printf '%s' "$doc" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("")
+    raise SystemExit(0)
+op = d.get("operation") if isinstance(d.get("operation"), dict) else {}
+print(op.get("status") or "")
+'
+}
+
+# Poll the operation (GET only) until terminal. Args: site_id wait poll.
+# Returns 0 active, 1 failed/reconnect_required, 3 timeout/unknown.
+plak_panel_infra_https_poll() {
+    local site_id="$1" wait_secs="$2" poll_secs="$3"
+    local elapsed=0 status=""
+    PLAK_HTTPS_TIMED_OUT=0
+    PLAK_HTTPS_UNKNOWN=0
+    while :; do
+        status=$(plak_panel_infra_https_op_status)
+        case "$status" in
+            active) return 0 ;;
+            failed|reconnect_required) return 1 ;;
+            queued|issuing|installing|verifying|"") ;;
+            *)
+                PLAK_HTTPS_UNKNOWN=1
+                return 3
+                ;;
+        esac
+        if [ "$status" = "" ]; then
+            local cert_status
+            local https_doc="${PLAK_HTTPS_JSON:-}"
+            [ -n "$https_doc" ] || https_doc="{}"
+            cert_status=$(printf '%s' "$https_doc" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("")
+    raise SystemExit(0)
+cert = d.get("certificate") if isinstance(d.get("certificate"), dict) else {}
+print(cert.get("status") or "")
+')
+            [ "$cert_status" = "active" ] && return 0
+        fi
+        if [ "$elapsed" -ge "$wait_secs" ]; then
+            PLAK_HTTPS_TIMED_OUT=1
+            return 3
+        fi
+        sleep "$poll_secs"
+        elapsed=$((elapsed + poll_secs))
+        plak_panel_infra_https_fetch "$site_id" "${PLAK_HTTPS_OP_ID:-}" || return 1
+    done
+}
+
+plak_panel_infra_https_emit() {
+    local site_id="$1" sel="$2"
+    if [ "${INF_JSON:-0}" = "1" ]; then
+        local suffix="" resume=""
+        if plak_panel_has_account; then
+            suffix=" --account $PLAK_PANEL_ACCOUNT_ID"
+        fi
+        if [ "${PLAK_HTTPS_OP_ID:-}" ]; then
+            resume="plak panel site-https-operation $sel $PLAK_HTTPS_OP_ID --wait ${PLAK_HTTPS_LAST_WAIT:-600} --poll ${PLAK_HTTPS_LAST_POLL:-15}$suffix"
+        else
+            resume="plak panel site-https $sel --wait ${PLAK_HTTPS_LAST_WAIT:-600} --poll ${PLAK_HTTPS_LAST_POLL:-15}$suffix"
+        fi
+        PLAK_H_SITE="$site_id" PLAK_H_OBJ="${PLAK_HTTPS_JSON:-null}" \
+        PLAK_H_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" PLAK_H_TIMED="${PLAK_HTTPS_TIMED_OUT:-0}" \
+        PLAK_H_UNKNOWN="${PLAK_HTTPS_UNKNOWN:-0}" PLAK_H_RESUME="$resume" python3 -c '
+import json, os
+try:
+    obj = json.loads(os.environ.get("PLAK_H_OBJ", "null"))
+except Exception:
+    obj = None
+out = {"site_id": int(os.environ["PLAK_H_SITE"]), "https": obj}
+if os.environ.get("PLAK_H_ACCOUNT"):
+    out["account_id"] = int(os.environ["PLAK_H_ACCOUNT"])
+if os.environ.get("PLAK_H_TIMED") == "1":
+    out["timed_out"] = True
+    out["resume_command"] = os.environ.get("PLAK_H_RESUME", "")
+if os.environ.get("PLAK_H_UNKNOWN") == "1":
+    out["unknown_status"] = True
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+'
+        return 0
+    fi
+    [ -n "${PLAK_HTTPS_NOTE:-}" ] && echo "$PLAK_HTTPS_NOTE"
+    PLAK_HTTPS_SEL="$sel"
+    PLAK_HTTPS_SITE_ID="$site_id"
+    printf '%s' "${PLAK_HTTPS_JSON:-null}" | plak_panel_infra_https_render
+    if [ "${PLAK_HTTPS_TIMED_OUT:-0}" = "1" ]; then
+        local suffix=""
+        plak_panel_has_account && suffix=" --account $PLAK_PANEL_ACCOUNT_ID"
+        if [ -n "${PLAK_HTTPS_OP_ID:-}" ]; then
+            echo "Still in progress after ${PLAK_HTTPS_LAST_WAIT:-600}s. Resume with 'plak panel site-https-operation $sel $PLAK_HTTPS_OP_ID --wait ${PLAK_HTTPS_LAST_WAIT:-600} --poll ${PLAK_HTTPS_LAST_POLL:-15}$suffix'; do not start another issuance."
+        else
+            echo "Still in progress after ${PLAK_HTTPS_LAST_WAIT:-600}s. Resume with 'plak panel site-https $sel --wait ${PLAK_HTTPS_LAST_WAIT:-600} --poll ${PLAK_HTTPS_LAST_POLL:-15}$suffix'."
+        fi
+    fi
+}
+
+plak_panel_infra_https_write() {
+    local body="$1"
+    if plak_panel_write_call POST "/api/v1/sites/$INF_SITE_ID/https/operations" "$body"; then
+        return 0
+    fi
+    local code
+    code=$(plak_connect_json_get "$PLAK_HTTP_BODY" "code")
+    if [ "${PLAK_HTTP_CURL_EXIT:-0}" = "28" ]; then
+        plak_ui_error "The issuance outcome is uncertain (timeout after sending). Check 'plak panel site-https $INF_SITE_SEL' before requesting anything again; the panel will not start a duplicate while an operation is active."
+        return 1
+    fi
+    case "$code" in
+        domain.origin_zone_not_linked)
+            plak_ui_error "No claimed zone covers this hostname yet. Claim/link the zone first ('plak panel domains list/add'), then retry issuance. No TXT record was created by the CLI."
+            ;;
+        domain.origin_site_not_ready)
+            plak_ui_error "The site/server is not ready for issuance yet (missing provider linkage). Wait for provisioning to finish, then retry."
+            ;;
+        domain.origin_not_permitted)
+            plak_ui_error "This token/account cannot issue this certificate (needs sites:write + certificates.create, and domains.publish placement; wildcard needs unrestricted publish). Nothing was started."
+            ;;
+        domain.authorization_expired|domain.authorization_revoked)
+            plak_ui_error "The provider authorization is no longer valid. Reconnect with 'plak panel domains connect', then retry issuance."
+            ;;
+        domain.connection_capability_missing)
+            plak_ui_error "The connection lacks the dns.write capability needed for the ACME DNS-01 challenge. Reconnect granting it, then retry."
+            ;;
+    esac
+    return 1
+}
+
+plak_panel_infra_https() {
+    local sub="$1"; shift
+    local site_id="$INF_SITE_ID" sel="$INF_SITE_SEL"
+    local wait_secs=0 poll_secs=15 renew=0 wildcard=0 op_id=""
+    case "$sub" in
+        site-https-issue) wait_secs=600 ;;
+    esac
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --wait)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --wait."; return 1; }
+                wait_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --poll."; return 1; }
+                poll_secs="$2"; shift 2 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --renew) renew=1; shift 1 ;;
+            --wildcard) wildcard=1; shift 1 ;;
+            --yes|-y) shift 1 ;;
+            --json) INF_JSON=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ "$sub" = "site-https-operation" ] && [ -z "$op_id" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                op_id="$1"; shift 1 ;;
+        esac
+    done
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    PLAK_HTTPS_LAST_WAIT="$wait_secs"
+    PLAK_HTTPS_LAST_POLL="$poll_secs"
+    PLAK_HTTPS_TIMED_OUT=0
+    PLAK_HTTPS_UNKNOWN=0
+    PLAK_HTTPS_NOTE=""
+
+    case "$sub" in
+        site-https-operation)
+            [ -n "$op_id" ] || { plak_ui_error "Usage: plak panel site-https-operation <site> <operation-id> [--json]"; return 1; }
+            case "$op_id" in *[!A-Za-z0-9_-]*) plak_ui_error "Invalid operation id '$op_id'."; return 1 ;; esac
+            plak_panel_infra_https_fetch "$site_id" "$op_id" || return 1
+            local rc=0
+            if [ "$wait_secs" -gt 0 ]; then
+                plak_panel_infra_https_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+            fi
+            plak_panel_infra_https_emit "$site_id" "$sel"
+            return "$rc"
+            ;;
+        site-https)
+            plak_panel_infra_https_fetch "$site_id" || return 1
+            local rc=0
+            if [ "$wait_secs" -gt 0 ]; then
+                plak_panel_infra_https_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+            fi
+            plak_panel_infra_https_emit "$site_id" "$sel"
+            return "$rc"
+            ;;
+        site-https-issue)
+            # Preflight from the panel-reported state: never start a
+            # duplicate while one operation is active, never issue when
+            # renewal needs a reconnect, never write without can_issue.
+            plak_panel_infra_https_fetch "$site_id" || return 1
+            local preflight
+            preflight=$(printf '%s' "$PLAK_HTTPS_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+op = d.get("operation") if isinstance(d.get("operation"), dict) else {}
+cert = d.get("certificate") if isinstance(d.get("certificate"), dict) else {}
+if d.get("needs_reconnect") or cert.get("status") == "reconnect_required" or op.get("status") == "reconnect_required":
+    print("reconnect-required")
+elif op.get("status") in ("queued", "issuing", "installing", "verifying"):
+    print("in-progress")
+elif not d.get("can_issue"):
+    print("cannot-issue")
+else:
+    print("ok")
+')
+            case "$preflight" in
+                reconnect-required)
+                    plak_ui_error "This certificate needs a reconnect before it can be renewed/issued: the provider authorization expired or was revoked. Reconnect with 'plak panel domains connect', then retry. No operation was started."
+                    return 1
+                    ;;
+                cannot-issue)
+                    plak_ui_error "The panel reports issuing is not available for this token/account (needs sites:write + certificates.create and domains.publish placement). No operation was started."
+                    return 1
+                    ;;
+                in-progress)
+                    PLAK_HTTPS_NOTE="An operation is already in progress for this site; following it instead of starting another."
+                    ;;
+                ok)
+                    local action="issue"
+                    [ "$renew" -eq 1 ] && action="renew"
+                    local body
+                    body=$(PLAK_H_ACTION="$action" PLAK_H_WILD="$wildcard" python3 -c '
+import json, os
+doc = {"action": os.environ["PLAK_H_ACTION"]}
+if os.environ.get("PLAK_H_WILD") == "1":
+    doc["wildcard"] = True
+print(json.dumps(doc))
+')
+                    plak_panel_infra_https_write "$body" || return 1
+                    PLAK_HTTPS_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+data = doc.get("data", doc)
+print(json.dumps(data if isinstance(data, dict) else {}, sort_keys=True))
+')
+                    PLAK_HTTPS_OP_ID=$(printf '%s' "$PLAK_HTTPS_JSON" | python3 -c 'import json, sys; print((json.load(sys.stdin).get("operation") or {}).get("id") or "")')
+                    ;;
+            esac
+            local rc=0
+            if [ "$wait_secs" -gt 0 ]; then
+                plak_panel_infra_https_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+            fi
+            plak_panel_infra_https_emit "$site_id" "$sel"
+            return "$rc"
+            ;;
+    esac
 }
 
 # Source: commands/panel-link
@@ -14138,6 +17504,11 @@ Usage:
   plak panel restart-server <id|name> [--account ID] [--yes] [--json]
   plak panel create-site --domain D --server <id|name> [--account ID] [--wait SECS] [--poll SECS] [--json]
   plak panel delete-site <id|domain> [--account ID] [--yes] [--json]
+  plak panel rename-site <site> --domain NEW [--account ID] [--wait SECS] [--poll SECS] [--json] (shared accounts only)
+  plak panel dns-publication <site> [--account ID] [--wait SECS] [--poll SECS] [--json]
+  plak panel dns-publication-retry <site> [--account ID] [--wait SECS] [--poll SECS] [--json]
+  plak panel dns-publication-confirm <site> [--account ID] [--yes] [--json]
+  plak panel dns-publication-remove-previous <site> [--account ID] [--yes] [--json]
 
 Create and operate panel servers and sites (write API). Without --account the
 command uses the personal workspace. With --account ID it uses
@@ -14187,6 +17558,20 @@ instead of creating another one. OS/database/PHP are part of the local purchase
 fingerprint: changing them with the same --name never silently reuses the
 previous request. Legacy create-server may answer servers.purchase_required; it
 never falls back to global or comped creation and is personal-only.
+
+Site DNS publication (CLI-61): create-site, rename-site and delete-site
+report the panel-tracked DNS publication of the site (dns_publication).
+The panel writes the provider record; the CLI never creates DNS records
+for a site by itself and never repeats a creation POST to drive DNS.
+Resume a pending publication with dns-publication-retry (it reassociates
+the existing site/operation), compare and confirm a destination conflict
+with dns-publication-confirm, and clean up the pre-rename record with
+dns-publication-remove-previous. Statuses: published, pending,
+publishing, pending_provider, conflict, manual. Writes need the
+sites:write token scope; publishing/replacing also needs the
+domains.publish grant and a dns.write-capable connection in the account
+(the panel enforces both). rename-site is shared-account only: personal
+site rename has no panel API route.
 HELP
 }
 
@@ -14224,6 +17609,27 @@ plak_panel_write_call() {
                                 plak_ui_error "Token lacks the billing:request scope. Grant it in the panel (Perfil > API Keys, tick billing:request). It can request a purchase and check its status; it cannot approve or pay."
                             fi
                             ;;
+                        */dns/records*)
+                            plak_ui_error "DNS record writes need the domains:dns-write token scope plus the dns.create/dns.update/dns.delete grant in $(plak_panel_account_text). The CLI did not retry another account; grant it in Perfil > API Keys or ask the owner."
+                            ;;
+                        */registrar/*)
+                            plak_ui_error "Registrar operations need the domains:read token scope, the domainRequests.create grant, and the registrar.read capability on that connection in $(plak_panel_account_text). The CLI did not retry another account or connection."
+                            ;;
+                        */domain-requests*)
+                            plak_ui_error "Domain requests need the domains:requests token scope plus the matching domainRequests grant in $(plak_panel_account_text). The CLI did not retry another account."
+                            ;;
+                        */tls)
+                            plak_ui_error "Zone TLS writes need the domains:tls-write token scope plus the tls.edge (visitor settings) or tls.origin (origin mode) grant in $(plak_panel_account_text). The CLI did not retry another account."
+                            ;;
+                        */https/*)
+                            plak_ui_error "Site HTTPS operations need the sites:write token scope and the matching certificates.create grant in $(plak_panel_account_text). The CLI did not retry another account."
+                            ;;
+                        */dns-publication/*)
+                            plak_ui_error "Site DNS publication writes need the sites:write token scope and, to publish or replace records, the domains.publish grant in $(plak_panel_account_text). The CLI did not retry another account."
+                            ;;
+                        */domain-connections*|*/domains*)
+                            plak_ui_error "This domain operation needs the account owner and the domains:manage token scope in $(plak_panel_account_text). The CLI did not retry another account; pair with 'plak connect --domains' or grant it in Perfil > API Keys."
+                            ;;
                         *"/accounts/"*)
                             plak_ui_error "The account or the delegated action was not granted for this token. Ask the organization owner to review your access; the CLI did not retry the personal workspace."
                             ;;
@@ -14236,7 +17642,32 @@ plak_panel_write_call() {
                     plak_ui_error "Account blocked. Contact support."
                     ;;
                 *)
-                    plak_ui_error "$(plak_connect_json_get "$PLAK_HTTP_BODY" "message")"
+                    case "$path" in
+                        */dns/records*)
+                            plak_ui_error "This DNS record write was not granted for this token in $(plak_panel_account_text) (domains:dns-write scope + dns.create/dns.update/dns.delete grant required). The CLI did not retry another account."
+                            ;;
+                        */registrar/*)
+                            plak_ui_error "This registrar operation was not granted for this token on that connection in $(plak_panel_account_text) (domains:read scope + domainRequests.create grant + registrar.read capability required). The CLI did not retry another account or connection."
+                            ;;
+                        */domain-requests*)
+                            plak_ui_error "This domain request operation was not granted for this token in $(plak_panel_account_text) (domains:requests scope + domainRequests grant required). The CLI did not retry another account."
+                            ;;
+                        */tls)
+                            plak_ui_error "This TLS write was not granted for this token in $(plak_panel_account_text) (domains:tls-write scope + tls.edge/tls.origin grant required). The CLI did not retry another account."
+                            ;;
+                        */https/*)
+                            plak_ui_error "This HTTPS operation was not granted for this token in $(plak_panel_account_text) (sites:write scope + certificates.create grant required). The CLI did not retry another account."
+                            ;;
+                        */dns-publication/*)
+                            plak_ui_error "This site DNS publication write was not granted for this token in $(plak_panel_account_text) (sites:write scope + domains.publish grant required to publish/replace). The CLI did not retry another account."
+                            ;;
+                        */domain-connections*|*/domains*)
+                            plak_ui_error "This domain operation was not granted for this token in $(plak_panel_account_text) (owner + domains:manage required). The CLI did not retry another account."
+                            ;;
+                        *)
+                            plak_ui_error "$(plak_connect_json_get "$PLAK_HTTP_BODY" "message")"
+                            ;;
+                    esac
                     ;;
             esac
             return 1
@@ -15630,6 +19061,319 @@ plak_panel_restart_server() {
     [ "$json" -eq 1 ] && printf '{"restarted":true,"id":%s}\n' "$id" || plak_ui_success "Server $id is restarting."
 }
 
+# --- Site DNS publication (CLI-61) ---------------------------------------
+# The panel tracks one DNS publication per site hostname and writes the
+# provider record itself. The CLI only reports the state and resumes the
+# existing operation (retry/confirm/remove); it never repeats a site
+# creation POST or writes zone DNS for a site on its own.
+
+# Extract the publication object from any panel document on stdin.
+# Prints the object JSON, or "null" when none is tracked.
+plak_panel_dns_publication_extract() {
+    python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("null")
+    raise SystemExit(0)
+def found(value):
+    if isinstance(value, dict) and "site_id" in value and "status" in value:
+        print(json.dumps(value, sort_keys=True))
+        return True
+    return False
+if isinstance(doc, dict):
+    data = doc.get("data", doc)
+    if isinstance(data, dict):
+        if isinstance(data.get("dns_publication"), dict):
+            print(json.dumps(data["dns_publication"], sort_keys=True))
+            raise SystemExit(0)
+        if found(data):
+            raise SystemExit(0)
+    if isinstance(doc.get("dns_publication"), dict):
+        print(json.dumps(doc["dns_publication"], sort_keys=True))
+        raise SystemExit(0)
+print("null")
+'
+}
+
+# Render one publication (stdin: object JSON or "null") with next actions.
+# Env: PLAK_PUB_SEL (selector for resume commands), PLAK_PUB_ACCOUNT (id or "").
+plak_panel_dns_publication_render() {
+    PLAK_PUB_SEL="${PLAK_PUB_SEL:-}" PLAK_PUB_ACCOUNT="${PLAK_PUB_ACCOUNT:-}" python3 -c '
+import json, os, sys
+try:
+    pub = json.load(sys.stdin)
+except Exception:
+    pub = None
+sel = os.environ.get("PLAK_PUB_SEL", "")
+suffix = (" --account " + os.environ["PLAK_PUB_ACCOUNT"]) if os.environ.get("PLAK_PUB_ACCOUNT") else ""
+def cmd(action):
+    return "plak panel %s %s%s" % (action, sel, suffix)
+if not isinstance(pub, dict):
+    print("DNS publication: none tracked for this site.")
+    print("Next: claim a provider zone covering the site hostname (plak panel domains list/add), then retry publication.")
+    raise SystemExit(0)
+status = pub.get("status") or "unknown"
+hostname = pub.get("hostname") or "?"
+print("DNS publication: %s for %s%s" % (status, hostname, (" (error: %s)" % pub["error_code"]) if pub.get("error_code") else ""))
+rec = pub.get("record") if isinstance(pub.get("record"), dict) else None
+desired = pub.get("desired") if isinstance(pub.get("desired"), dict) else {}
+def fmt_record(r):
+    if not isinstance(r, dict):
+        return None
+    return "%s %s -> %s%s" % (
+        r.get("type") or "?", r.get("relative_name") or r.get("name") or "?",
+        r.get("content") or "-", " (proxied)" if r.get("proxied") else "")
+if rec:
+    prov = (" [%s]" % rec["provenance"]) if rec.get("provenance") else ""
+    print("  Current record: %s%s" % (fmt_record(rec), prov))
+if desired.get("content"):
+    print("  Desired record: %s %s -> %s%s" % (
+        desired.get("type") or "A", desired.get("name") or "@", desired.get("content"),
+        " (proxied)" if desired.get("proxied") else ""))
+prev = pub.get("previous_record") if isinstance(pub.get("previous_record"), dict) else None
+if prev:
+    print("  Previous record kept: %s" % fmt_record(prev))
+if pub.get("published_at"):
+    print("  Published at: %s" % pub["published_at"])
+hints = {
+    "zone_not_linked": "No claimed zone covers this hostname. Claim it first (plak panel domains list / add), then retry.",
+    "authorization_expired": "Reconnect the provider account (plak panel domains connect), then retry.",
+    "capability_missing": "The connection lacks the dns.write capability. Reconnect granting it (plak panel domains connect --capability dns.read --capability dns.write), then retry.",
+    "edge_not_covered": "The proxied record needs edge coverage for this hostname. Reconnect or adjust the zone proxy settings, then retry.",
+    "publish_not_permitted": "Publishing needs the domains.publish grant in this account (and sites:write). Ask the owner to review access.",
+    "authorization_missing": "No usable provider authorization context. Reconnect the provider (plak panel domains connect), then retry.",
+    "destination_unavailable": "The server has no public destination yet. Wait for provisioning, then retry.",
+    "provider_rate_limited": "The provider rate limited the write. Wait, then retry.",
+    "provider_unavailable": "The provider could not complete the write. Retry shortly.",
+    "zone_not_found": "The provider zone was not found for this connection. Reconnect the account, then retry.",
+    "zone_mismatch": "The zone no longer belongs to the connected account. Reconnect/reclaim the domain, then retry.",
+}
+if status == "published":
+    if pub.get("previous_record_removal_available"):
+        print("Next: remove the previous record left by the rename: %s --yes" % cmd("dns-publication-remove-previous"))
+elif status in ("pending", "publishing"):
+    print("Next: follow progress without re-creating anything: %s --wait 300" % cmd("dns-publication"))
+elif status == "pending_provider":
+    print("Next: provider confirmation is pending; reassociate the existing operation: %s" % cmd("dns-publication-retry"))
+elif status == "conflict":
+    print("Next: compare the current and desired records above, then replace explicitly: %s --yes" % cmd("dns-publication-confirm"))
+elif status == "manual":
+    hint = hints.get(pub.get("error_code") or "")
+    if hint:
+        print("Next: %s" % hint)
+    if pub.get("retryable"):
+        print("Next: retry on the existing operation: %s" % cmd("dns-publication-retry"))
+    else:
+        print("Next: fix the cause above, then: %s" % cmd("dns-publication-retry"))
+else:
+    print("Next: check the state in the panel: %s" % cmd("dns-publication"))
+'
+}
+
+# Fetch the publication for a site id into PLAK_PUB_JSON (object or "null").
+plak_panel_dns_publication_fetch() {
+    local site_id="$1"
+    plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/sites/$site_id" || return 1
+    PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+    [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+}
+
+plak_panel_dns_publication_status() {
+    printf '%s' "${PLAK_PUB_JSON:-null}" | python3 -c '
+import json, sys
+try:
+    pub = json.load(sys.stdin)
+except Exception:
+    pub = None
+print(pub.get("status") or "" if isinstance(pub, dict) else "")
+'
+}
+
+# Poll GET site detail while publication is pending/publishing. Args:
+# site_id wait poll. Sets PLAK_PUB_TIMED_OUT. Returns 0 settled, 3 timeout.
+plak_panel_dns_publication_poll() {
+    local site_id="$1" wait_secs="$2" poll_secs="$3"
+    local elapsed=0 status
+    PLAK_PUB_TIMED_OUT=0
+    while :; do
+        status=$(plak_panel_dns_publication_status)
+        case "$status" in
+            pending|publishing) ;;
+            *) return 0 ;;
+        esac
+        if [ "$elapsed" -ge "$wait_secs" ]; then
+            PLAK_PUB_TIMED_OUT=1
+            return 3
+        fi
+        sleep "$poll_secs"
+        elapsed=$((elapsed + poll_secs))
+        plak_panel_dns_publication_fetch "$site_id" || return 1
+    done
+}
+
+# Emit PLAK_PUB_JSON per PUB_JSON_MODE (human render or stable --json).
+plak_panel_dns_publication_emit() {
+    local site_id="$1" sel="$2" json="$3" wait_secs="${4:-0}" poll_secs="${5:-10}"
+    if [ "$json" = "1" ]; then
+        PLAK_PUB_SITE_ID="$site_id" PLAK_PUB_WAIT="$wait_secs" PLAK_PUB_POLL="$poll_secs" \
+        PLAK_PUB_TIMED_OUT="${PLAK_PUB_TIMED_OUT:-0}" PLAK_PUB_OBJ="${PLAK_PUB_JSON:-null}" \
+        PLAK_PUB_ACCOUNT_ID="${PLAK_PANEL_ACCOUNT_ID:-}" PLAK_PUB_SEL="$sel" python3 -c '
+import json, os
+try:
+    pub = json.loads(os.environ.get("PLAK_PUB_OBJ", "null"))
+except Exception:
+    pub = None
+out = {"site_id": int(os.environ["PLAK_PUB_SITE_ID"]), "dns_publication": pub}
+if os.environ.get("PLAK_PUB_ACCOUNT_ID"):
+    out["account_id"] = int(os.environ["PLAK_PUB_ACCOUNT_ID"])
+if os.environ.get("PLAK_PUB_TIMED_OUT") == "1":
+    out["timed_out"] = True
+    suffix = (" --account " + os.environ["PLAK_PUB_ACCOUNT_ID"]) if os.environ.get("PLAK_PUB_ACCOUNT_ID") else ""
+    out["resume_command"] = "plak panel dns-publication %s --wait %s --poll %s%s" % (
+        os.environ.get("PLAK_PUB_SEL", ""), os.environ.get("PLAK_PUB_WAIT", "0"),
+        os.environ.get("PLAK_PUB_POLL", "10"), suffix)
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+'
+        return 0
+    fi
+    PLAK_PUB_SEL="$sel"
+    PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+    printf '%s' "${PLAK_PUB_JSON:-null}" | plak_panel_dns_publication_render
+    if [ "${PLAK_PUB_TIMED_OUT:-0}" = "1" ]; then
+        local suffix=""
+        plak_panel_has_account && suffix=" --account $PLAK_PANEL_ACCOUNT_ID"
+        echo "Still pending after ${wait_secs}s. Resume with 'plak panel dns-publication $sel --wait $wait_secs --poll $poll_secs$suffix'; do not re-create the site."
+    fi
+}
+
+plak_panel_dns_publication_cmd() {
+    local action="$1"; shift
+    local sel="" wait_secs=0 poll_secs=10 json=0 yes=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --wait) wait_secs="$2"; shift 2 ;;
+            --poll) poll_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --yes|-y) yes=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ -z "$sel" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                sel="$1"; shift 1 ;;
+        esac
+    done
+    [ -n "$sel" ] || { plak_ui_error "Usage: plak panel $action <site> [--json]"; return 1; }
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    local site_id
+    site_id=$(plak_panel_wp_site "$sel") || return 1
+    PLAK_PUB_TIMED_OUT=0
+
+    case "$action" in
+        dns-publication)
+            plak_panel_dns_publication_fetch "$site_id" || return 1
+            if [ "$wait_secs" -gt 0 ]; then
+                local rc=0
+                plak_panel_dns_publication_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+                plak_panel_dns_publication_emit "$site_id" "$sel" "$json" "$wait_secs" "$poll_secs"
+                return "$rc"
+            fi
+            ;;
+        dns-publication-retry)
+            # Reassociates the existing site/publication operation; this is
+            # never a new site creation.
+            plak_panel_write_call POST "/api/v1/sites/$site_id/dns-publication/retry" "" || return 1
+            PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+            [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+            if [ "$wait_secs" -gt 0 ]; then
+                local rc=0
+                plak_panel_dns_publication_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+                plak_panel_dns_publication_emit "$site_id" "$sel" "$json" "$wait_secs" "$poll_secs"
+                return "$rc"
+            fi
+            ;;
+        dns-publication-confirm)
+            plak_panel_dns_publication_fetch "$site_id" || return 1
+            local status
+            status=$(plak_panel_dns_publication_status)
+            if [ "$status" != "conflict" ]; then
+                plak_ui_error "Site $sel has no DNS conflict to confirm (publication status: ${status:-none}). Nothing was replaced."
+                return 1
+            fi
+            local expected summary hostname
+            expected=$(printf '%s' "$PLAK_PUB_JSON" | python3 -c '
+import json, sys
+pub = json.load(sys.stdin)
+rec = pub.get("record") if isinstance(pub.get("record"), dict) else {}
+keys = ("id", "type", "relative_name", "content", "proxied", "ttl", "priority")
+print(json.dumps({k: rec[k] for k in keys if k in rec and rec[k] is not None}, sort_keys=True))
+')
+            summary=$(printf '%s' "$PLAK_PUB_JSON" | python3 -c '
+import json, sys
+pub = json.load(sys.stdin)
+rec = pub.get("record") or {}
+desired = pub.get("desired") or {}
+print("%s -> %s | desired %s -> %s" % (
+    rec.get("relative_name") or rec.get("name") or "?", rec.get("content") or "-",
+    desired.get("name") or "?", desired.get("content") or "-"))
+')
+            hostname=$(plak_connect_json_get "$PLAK_PUB_JSON" "hostname")
+            plak_panel_write_confirm "Replace the current DNS record for ${hostname:-$sel} ($summary) with the site's desired record?" "$yes" || return 1
+            [ -n "$expected" ] && [ "$expected" != "{}" ] || { plak_ui_error "No current record snapshot to confirm against. Re-check with 'plak panel dns-publication $sel'."; return 1; }
+            local body
+            body=$(PLAK_EXP="$expected" python3 -c 'import json, os; print(json.dumps({"expected": json.loads(os.environ["PLAK_EXP"])}))')
+            plak_panel_write_call POST "/api/v1/sites/$site_id/dns-publication/confirm-replacement" "$body" || return 1
+            PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+            [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+            ;;
+        dns-publication-remove-previous)
+            plak_panel_dns_publication_fetch "$site_id" || return 1
+            local available
+            available=$(printf '%s' "$PLAK_PUB_JSON" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin).get("previous_record_removal_available") else "false")' 2>/dev/null)
+            if [ "$available" != "true" ]; then
+                plak_ui_error "Site $sel has no previous DNS record available for removal. Nothing was deleted."
+                return 1
+            fi
+            local prev_summary
+            prev_summary=$(printf '%s' "$PLAK_PUB_JSON" | python3 -c '
+import json, sys
+pub = json.load(sys.stdin)
+prev = pub.get("previous_record") or {}
+print("%s %s -> %s" % (prev.get("type") or "?", prev.get("relative_name") or "?", prev.get("content") or "-"))
+')
+            plak_panel_write_confirm "Remove the previous DNS record ($prev_summary) left by the rename?" "$yes" || return 1
+            plak_panel_write_call POST "/api/v1/sites/$site_id/dns-publication/remove-previous" "{}" || return 1
+            PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+            [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+            ;;
+    esac
+    plak_panel_dns_publication_emit "$site_id" "$sel" "$json" "$wait_secs" "$poll_secs"
+}
+
+plak_panel_create_site_json() {
+    # Env: PLAK_CS_ID PLAK_CS_DOMAIN PLAK_CS_STATUS ("" = immediate shape)
+    # PLAK_CS_PUB (publication JSON or "null")
+    PLAK_CS_ID="${CS_ID:-}" PLAK_CS_DOMAIN="${CS_DOMAIN:-}" PLAK_CS_STATUS="${CS_STATUS:-}" \
+    PLAK_CS_PUB="${CS_PUB:-null}" python3 -c '
+import json, os
+try:
+    pub = json.loads(os.environ.get("PLAK_CS_PUB", "null"))
+except Exception:
+    pub = None
+out = {"created": True, "id": int(os.environ["PLAK_CS_ID"]), "domain": os.environ["PLAK_CS_DOMAIN"]}
+if os.environ.get("PLAK_CS_STATUS"):
+    out["status"] = os.environ["PLAK_CS_STATUS"]
+out["dns_publication"] = pub
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+'
+}
+
 plak_panel_create_site() {
     local domain="" server_sel="" wait_secs=600 poll_secs=15 json=0
     while [ $# -gt 0 ]; do
@@ -15645,7 +19389,7 @@ plak_panel_create_site() {
     [ -n "$domain" ] && [ -n "$server_sel" ] || { plak_ui_error "Missing required flags: --domain --server <id|name>."; return 1; }
     local server_id
     server_id=$(plak_panel_resolve_server "$server_sel") || return 1
-    local body id status
+    local body id status pub
     body=$(PLAK_D="$domain" PLAK_S="$server_id" python3 -c '
 import json, os
 print(json.dumps({"domain": os.environ["PLAK_D"], "server_id": int(os.environ["PLAK_S"])}))
@@ -15653,18 +19397,41 @@ print(json.dumps({"domain": os.environ["PLAK_D"], "server_id": int(os.environ["P
     plak_panel_write_call POST "/api/v1/sites" "$body" || return 1
     id=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.id")
     status=$(plak_connect_json_get "$PLAK_PANEL_JSON" "data.status")
+    pub=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+    [ -n "$pub" ] || pub="null"
     [ -n "$id" ] || { plak_ui_error "Invalid creation response."; return 1; }
     if [ "$status" = "active" ]; then
-        [ "$json" -eq 1 ] && printf '{"created":true,"id":%s,"domain":%s}\n' "$id" "$(plak_json_string "$domain")" || plak_ui_success "Site $domain created (id $id)."
+        if [ "$json" -eq 1 ]; then
+            CS_ID="$id" CS_DOMAIN="$domain" CS_PUB="$pub" plak_panel_create_site_json
+        else
+            plak_ui_success "Site $domain created (id $id)."
+            PLAK_PUB_SEL="$id"; PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+            printf '%s' "$pub" | plak_panel_dns_publication_render
+        fi
         return 0
     fi
     [ "$json" -eq 0 ] && echo "Site $domain provisioning (status: ${status:-busy}). Waiting up to ${wait_secs}s..."
     if plak_panel_poll_active sites "$id" "$wait_secs" "$poll_secs" "$json"; then
-        [ "$json" -eq 1 ] && printf '{"created":true,"id":%s,"domain":%s,"status":"active"}\n' "$id" "$(plak_json_string "$domain")" || plak_ui_success "Site $domain is active."
+        pub=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+        [ -n "$pub" ] || pub="null"
+        if [ "$json" -eq 1 ]; then
+            CS_ID="$id" CS_DOMAIN="$domain" CS_STATUS="active" CS_PUB="$pub" plak_panel_create_site_json
+        else
+            plak_ui_success "Site $domain is active."
+            PLAK_PUB_SEL="$id"; PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+            printf '%s' "$pub" | plak_panel_dns_publication_render
+        fi
         return 0
     else
         local rc=$?
-        [ "$json" -eq 1 ] && printf '{"created":true,"id":%s,"domain":%s,"status":"unknown"}\n' "$id" "$(plak_json_string "$domain")"
+        pub=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+        [ -n "$pub" ] || pub="null"
+        if [ "$json" -eq 1 ]; then
+            CS_ID="$id" CS_DOMAIN="$domain" CS_STATUS="unknown" CS_PUB="$pub" plak_panel_create_site_json
+        elif [ "$pub" != "null" ]; then
+            PLAK_PUB_SEL="$id"; PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+            printf '%s' "$pub" | plak_panel_dns_publication_render
+        fi
         return "$rc"
     fi
 }
@@ -15675,7 +19442,7 @@ plak_panel_delete_site() {
         case "$1" in --yes|-y) yes=1; shift 1 ;; --json) json=1; shift 1 ;; -*) plak_ui_error "Unknown flag: $1"; return 1 ;; *) sel="$1"; shift 1 ;; esac
     done
     [ -n "$sel" ] || { plak_ui_error "Usage: plak panel delete-site <id|domain> [--yes]"; return 1; }
-    local id="$sel" body=""
+    local id="$sel" body="" pub_preview="null"
     if [[ ! "$sel" =~ ^[0-9]+$ ]]; then
         plak_panel_get "$PLAK_PANEL_URL_OUT/api/v1/sites?page=1&per_page=100" || return 1
         id=$(PLAK_JSON_DOC="$PLAK_PANEL_JSON" PLAK_SEL="$sel" python3 -c '
@@ -15700,10 +19467,106 @@ for item in json.loads(os.environ["PLAK_JSON_DOC"]).get("data", []):
 import json, os
 print(json.dumps({"domain": os.environ["PLAK_D"], "confirmation": os.environ["PLAK_C"]}))
 ')
+        pub_preview=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+        [ -n "$pub_preview" ] || pub_preview="null"
+        if [ "$pub_preview" != "null" ]; then
+            local pub_status pub_host
+            pub_status=$(printf '%s' "$pub_preview" | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get("status") or "?")' 2>/dev/null)
+            pub_host=$(plak_connect_json_get "$pub_preview" "hostname")
+            echo "DNS publication for this site: ${pub_status} (${pub_host:-$pdomain})."
+        fi
     fi
     plak_panel_write_confirm "Delete panel site '$sel' (id $id)? This cannot be undone." "$yes" || return 1
     plak_panel_write_call DELETE "/api/v1/sites/$id" "$body" || return 1
-    [ "$json" -eq 1 ] && printf '{"deleted":true,"id":%s}\n' "$id" || plak_ui_success "Site $id deleted."
+    if [ "$json" -eq 1 ]; then
+        PLAK_DEL_ID="$id" PLAK_DEL_PUB="$pub_preview" python3 -c '
+import json, os
+try:
+    pub = json.loads(os.environ.get("PLAK_DEL_PUB", "null"))
+except Exception:
+    pub = None
+print(json.dumps({"deleted": True, "id": int(os.environ["PLAK_DEL_ID"]), "dns_publication": pub}, sort_keys=True, separators=(",", ":")))
+'
+    else
+        plak_ui_success "Site $id deleted."
+        echo "The panel removes the Plak-created DNS record for this site when unchanged; reused records are kept."
+    fi
+}
+
+plak_panel_rename_site() {
+    local sel="" domain="" wait_secs=0 poll_secs=10 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --domain)
+                [ $# -ge 2 ] || { plak_ui_error "Missing value for --domain."; return 1; }
+                domain="$2"; shift 2 ;;
+            --domain=*) domain="${1#*=}"; shift 1 ;;
+            --wait) wait_secs="$2"; shift 2 ;;
+            --poll) poll_secs="$2"; shift 2 ;;
+            --wait=*) wait_secs="${1#*=}"; shift 1 ;;
+            --poll=*) poll_secs="${1#*=}"; shift 1 ;;
+            --json) json=1; shift 1 ;;
+            --panel) shift 2 ;;
+            --dev) shift 1 ;;
+            --*) plak_ui_error "Unknown flag: $1"; return 1 ;;
+            *)
+                [ -z "$sel" ] || { plak_ui_error "Unexpected argument: $1"; return 1; }
+                sel="$1"; shift 1 ;;
+        esac
+    done
+    [ -n "$sel" ] && [ -n "$domain" ] || { plak_ui_error "Usage: plak panel rename-site <site> --domain NEW [--account ID] [--json]"; return 1; }
+    case "$wait_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --wait '$wait_secs'."; return 1 ;; esac
+    case "$poll_secs" in ''|*[!0-9]*) plak_ui_error "Invalid --poll '$poll_secs'."; return 1 ;; esac
+    [ "$poll_secs" -ge 1 ] || poll_secs=1
+    if ! plak_panel_has_account; then
+        plak_ui_error "rename-site needs --account ID: personal site rename has no panel API route on this panel. Use the web panel for a personal site; nothing was sent."
+        return 1
+    fi
+    domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+    if ! [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$ ]] || [ "${#domain}" -gt 253 ]; then
+        plak_ui_error "Invalid --domain '$domain': use a plain hostname like newsite.example."
+        return 1
+    fi
+    local site_id
+    site_id=$(plak_panel_wp_site "$sel") || return 1
+    local body
+    body=$(PLAK_D="$domain" python3 -c 'import json, os; print(json.dumps({"domain": os.environ["PLAK_D"]}))')
+    plak_panel_write_call PATCH "/api/v1/sites/$site_id/settings" "$body" || return 1
+    PLAK_PUB_JSON=$(printf '%s' "$PLAK_PANEL_JSON" | plak_panel_dns_publication_extract)
+    [ -n "$PLAK_PUB_JSON" ] || PLAK_PUB_JSON="null"
+    PLAK_PUB_TIMED_OUT=0
+    local rc=0
+    if [ "$wait_secs" -gt 0 ]; then
+        plak_panel_dns_publication_poll "$site_id" "$wait_secs" "$poll_secs" || rc=$?
+    fi
+    if [ "$json" -eq 1 ]; then
+        PLAK_RN_ID="$site_id" PLAK_RN_DOMAIN="$domain" PLAK_RN_PUB="$PLAK_PUB_JSON" \
+        PLAK_RN_TIMED_OUT="${PLAK_PUB_TIMED_OUT:-0}" PLAK_RN_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}" \
+        PLAK_RN_WAIT="$wait_secs" PLAK_RN_POLL="$poll_secs" python3 -c '
+import json, os
+try:
+    pub = json.loads(os.environ.get("PLAK_RN_PUB", "null"))
+except Exception:
+    pub = None
+out = {"id": int(os.environ["PLAK_RN_ID"]), "domain": os.environ["PLAK_RN_DOMAIN"], "dns_publication": pub}
+if os.environ.get("PLAK_RN_ACCOUNT"):
+    out["account_id"] = int(os.environ["PLAK_RN_ACCOUNT"])
+if os.environ.get("PLAK_RN_TIMED_OUT") == "1":
+    out["timed_out"] = True
+    out["resume_command"] = "plak panel dns-publication %s --wait %s --poll %s --account %s" % (
+        os.environ["PLAK_RN_ID"], os.environ.get("PLAK_RN_WAIT", "0"),
+        os.environ.get("PLAK_RN_POLL", "10"), os.environ.get("PLAK_RN_ACCOUNT", ""))
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+'
+    else
+        plak_ui_success "Site #$site_id renamed to $domain in $(plak_panel_account_text)."
+        PLAK_PUB_SEL="$site_id"; PLAK_PUB_ACCOUNT="${PLAK_PANEL_ACCOUNT_ID:-}"
+        printf '%s' "$PLAK_PUB_JSON" | plak_panel_dns_publication_render
+        if [ "${PLAK_PUB_TIMED_OUT:-0}" = "1" ]; then
+            echo "DNS publication still pending after ${wait_secs}s. Resume with 'plak panel dns-publication $site_id --wait $wait_secs --poll $poll_secs --account $PLAK_PANEL_ACCOUNT_ID'."
+        fi
+    fi
+    return "$rc"
 }
 
 # Source: commands/remote

@@ -26,6 +26,63 @@ cat > "$tmpdir/stub.py" <<'PY'
 import http.server, json, urllib.parse
 WRITE = "infra-test-token"
 APP = {"project": "wordpress"}
+HTTPS_POSTS = []
+HTTPS_OPS = {}
+def https_pub(status, edge=True, proxied=False):
+    return {"site_id": 0, "domain_id": 301, "hostname": "", "status": status, "edge_covered": edge,
+            "record": {"id": "rec-x", "type": "A", "relative_name": "@", "name": "", "content": "203.0.113.10", "proxied": proxied, "provenance": "plak"},
+            "desired": {"type": "A", "name": "@", "content": "203.0.113.10", "proxied": proxied, "ttl": 1},
+            "confirmed": None, "previous_record": None, "previous_record_removal_available": False,
+            "error_code": None, "retryable": False, "last_attempt_at": None, "published_at": None}
+def https_site(sid, hostname, cert, op, pub, can_issue=True, needs_reconnect=False):
+    if pub:
+        pub["site_id"] = sid
+        pub["hostname"] = hostname
+        if pub.get("record"):
+            pub["record"]["name"] = hostname
+    return {"hostname": hostname, "wildcard": False, "certificate": cert, "operation": op,
+            "dns_publication": pub, "can_issue": can_issue, "needs_reconnect": needs_reconnect}
+SITES_HTTPS = {
+    31: https_site(31, "infra.example",
+        {"status": "active", "expires_at": "2027-01-01T00:00:00.000000Z", "serial_number": "04AB12CD", "ploi_certificate_id": 55},
+        {"id": "op-31-old", "action": "issue", "status": "active", "error_code": None,
+         "created_at": "2026-01-01T00:00:00.000000Z", "updated_at": "2026-01-01T00:00:00.000000Z"},
+        https_pub("published", proxied=True)),
+    32: https_site(32, "nocert.example", None, None,
+        https_pub("manual", edge=False)),
+    33: https_site(33, "old.example",
+        {"status": "reconnect_required", "expires_at": "2026-06-01T00:00:00.000000Z", "serial_number": "04FF99", "ploi_certificate_id": 56},
+        {"id": "op-33-old", "action": "renew", "status": "failed", "error_code": "authorization_revoked",
+         "created_at": "2026-01-01T00:00:00.000000Z", "updated_at": "2026-01-01T00:00:00.000000Z"},
+        https_pub("published"), needs_reconnect=True),
+    34: https_site(34, "slow.example",
+        {"status": "pending", "expires_at": None, "serial_number": None, "ploi_certificate_id": None},
+        {"id": "op-34-live", "action": "issue", "status": "issuing", "error_code": None,
+         "created_at": "2026-01-01T00:00:00.000000Z", "updated_at": "2026-01-01T00:00:00.000000Z"},
+        https_pub("published", proxied=True)),
+}
+HTTPS_OPS["op-34-live"] = {"site": 34, "polls": 0}
+HTTPS_OPS["op-33-old"] = {"site": 33, "polls": 99, "terminal": True}
+def https_present(sid):
+    return json.loads(json.dumps(SITES_HTTPS[sid]))
+def https_advance(op_id):
+    rec = HTTPS_OPS[op_id]
+    if rec.get("terminal"):
+        return https_present(rec["site"])
+    rec["polls"] += 1
+    sid = rec["site"]
+    site = SITES_HTTPS[sid]
+    if rec["polls"] >= 3:
+        site["certificate"] = {"status": "active", "expires_at": "2027-01-01T00:00:00.000000Z",
+                               "serial_number": "04CD34", "ploi_certificate_id": 77}
+        site["operation"] = {"id": op_id, "action": rec.get("action", "issue"), "status": "active",
+                             "error_code": None, "created_at": "2026-01-01T00:00:00.000000Z",
+                             "updated_at": "2026-01-02T00:00:00.000000Z"}
+    else:
+        site["operation"] = {"id": op_id, "action": rec.get("action", "issue"), "status": "issuing",
+                             "error_code": None, "created_at": "2026-01-01T00:00:00.000000Z",
+                             "updated_at": "2026-01-01T00:00:00.000000Z"}
+    return https_present(sid)
 class H(http.server.BaseHTTPRequestHandler):
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
@@ -51,6 +108,9 @@ class H(http.server.BaseHTTPRequestHandler):
         except Exception:
             return {}
     def do_GET(self):
+        if urllib.parse.urlsplit(self.path).path == "/__stats":
+            self._json(200, {"https_posts": HTTPS_POSTS})
+            return
         a = self._auth()
         if a == "bad":
             self._json(401, {"code": "personal_token.invalid", "message": "x", "hint": "y"})
@@ -77,6 +137,20 @@ class H(http.server.BaseHTTPRequestHandler):
             self._json(200, {"data": {"fastcgi_cache_enabled": True, "opcache_enabled": True}})
         elif tail.endswith("/apps"):
             self._json(200, {"project": APP["project"], "wordpress_setup_completed": True})
+        elif "/https/operations/" in tail:
+            import re
+            m = re.match(r"^/api/v1/(?:accounts/\d+/)?sites/(\d+)/https/operations/([^/]+)$", tail)
+            if not m or m.group(2) not in HTTPS_OPS:
+                self._json(404, {"code": "not_found", "message": "Operation not found.", "hint": ""})
+            else:
+                self._json(200, {"data": https_advance(m.group(2))})
+        elif "/https" in tail:
+            import re
+            m = re.match(r"^/api/v1/(?:accounts/\d+/)?sites/(\d+)/https$", tail)
+            if not m or int(m.group(1)) not in SITES_HTTPS:
+                self._json(404, {"code": "not_found", "message": "Not found.", "hint": ""})
+            else:
+                self._json(200, {"data": https_present(int(m.group(1)))})
         else:
             self._json(404, {"code": "not_found", "message": "Not found.", "hint": ""})
     def do_POST(self):
@@ -118,6 +192,28 @@ class H(http.server.BaseHTTPRequestHandler):
         elif tail.endswith("/apps"):
             APP["project"] = body["type"]
             self._json(202, {"project": body["type"], "status": "installing"})
+        elif "/https/operations" in tail:
+            import re
+            m = re.match(r"^/api/v1/(?:accounts/\d+/)?sites/(\d+)/https/operations$", tail)
+            if not m or int(m.group(1)) not in SITES_HTTPS:
+                self._json(404, {"code": "not_found", "message": "Not found.", "hint": ""})
+                return
+            sid = int(m.group(1))
+            HTTPS_POSTS.append({"path": tail, "body": body})
+            if sid == 33:
+                self._json(403, {"code": "domain.origin_not_permitted", "message": "Not permitted.", "retryable": False})
+                return
+            if body.get("action") not in ("issue", "renew"):
+                self._json(422, {"code": "domain.tls_invalid", "message": "Invalid.", "retryable": False})
+                return
+            op_id = "op-%d-%d" % (sid, len(HTTPS_POSTS))
+            HTTPS_OPS[op_id] = {"site": sid, "polls": 0, "action": body.get("action")}
+            site = SITES_HTTPS[sid]
+            site["certificate"] = {"status": "pending", "expires_at": None, "serial_number": None, "ploi_certificate_id": None}
+            site["operation"] = {"id": op_id, "action": body.get("action"), "status": "queued", "error_code": None,
+                                 "created_at": "2026-01-01T00:00:00.000000Z", "updated_at": "2026-01-01T00:00:00.000000Z"}
+            site["wildcard"] = bool(body.get("wildcard"))
+            self._json(202, {"data": https_present(sid)})
         else:
             self._json(404, {"code": "not_found", "message": "Not found.", "hint": ""})
     def do_PUT(self):
@@ -256,6 +352,128 @@ grep -q wordpress "$tmpdir/app.txt" || fail "app rows"
 grep -q installed "$tmpdir/appinstall.json" || fail "app-install poll"
 ./plak.sh panel app-uninstall infra.example --yes --json > "$tmpdir/appun.json" || fail "app-uninstall"
 grep -q uninstalled "$tmpdir/appun.json" || fail "app-uninstall poll"
+
+# --- HTTPS / origin certificate (CLI-62) ---
+https_posts_count() { curl -fsS "$PANEL/__stats" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["https_posts"]))'; }
+
+./plak.sh panel site-https infra.example > "$tmpdir/https31.txt" || fail "site-https show"
+grep -q "Origin certificate: active" "$tmpdir/https31.txt" || fail "https cert active"
+grep -q "Edge coverage confirmed" "$tmpdir/https31.txt" || fail "https edge line"
+grep -q "expires 2027" "$tmpdir/https31.txt" || fail "https expiry"
+./plak.sh panel site-https 31 --json > "$tmpdir/https31.json" || fail "site-https json"
+python3 - "$tmpdir/https31.json" <<'PY' || fail "https json shape"
+import json, sys
+raw = open(sys.argv[1]).read()
+r = json.loads(raw)
+assert r["site_id"] == 31, r
+assert r["https"]["certificate"]["status"] == "active", r
+assert r["https"]["operation"]["status"] == "active", r
+assert r["https"]["dns_publication"]["edge_covered"] is True, r
+assert "BEGIN" not in raw and "PRIVATE KEY" not in raw, raw
+PY
+./plak.sh panel site-https-operation 31 op-nope 2>/dev/null && fail "missing operation accepted"
+
+https_before=$(https_posts_count)
+./plak.sh panel site-https-issue 32 --poll 1 --wait 20 --json > "$tmpdir/https-issue32.json" || fail "site-https-issue 32"
+python3 - "$tmpdir/https-issue32.json" <<'PY' || fail "issue json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["https"]["operation"]["status"] == "active", r
+assert r["https"]["certificate"]["status"] == "active", r
+assert "timed_out" not in r, r
+PY
+[ $(( $(https_posts_count) - https_before )) = "1" ] || fail "issue posts"
+curl -fsS "$PANEL/__stats" > "$tmpdir/https-stats.json" || fail "https stats"
+python3 - "$tmpdir/https-stats.json" <<'PY' || fail "issue post path/body"
+import json, sys
+posts = json.load(open(sys.argv[1]))["https_posts"]
+rec = [p for p in posts if "/sites/32/" in p["path"]][-1]
+assert rec["path"] == "/api/v1/sites/32/https/operations", rec
+assert rec["body"] == {"action": "issue"}, rec
+PY
+
+# already-running operation is followed, never duplicated
+./plak.sh panel site-https-issue 34 --poll 1 --wait 20 --json > "$tmpdir/https-issue34.json" || fail "site-https-issue resumes"
+python3 - "$tmpdir/https-issue34.json" <<'PY' || fail "resume json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["https"]["operation"]["id"] == "op-34-live", r
+assert r["https"]["operation"]["status"] == "active", r
+PY
+curl -fsS "$PANEL/__stats" | python3 -c '
+import json, sys
+posts = json.load(sys.stdin)["https_posts"]
+assert not [p for p in posts if "/sites/34/" in p["path"]], posts
+' || fail "duplicate issuance started for in-progress site"
+
+# timeout while polling, then resume through the operation command (GET only)
+./plak.sh panel site-https-issue 32 --wait 0 --json > "$tmpdir/https-issue32b.json" || fail "site-https-issue wait 0"
+op32=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["https"]["operation"]["id"])' "$tmpdir/https-issue32b.json")
+https_before=$(https_posts_count)
+set +e
+./plak.sh panel site-https-operation 32 "$op32" --wait 1 --poll 1 --json > "$tmpdir/https-timeout.json" 2>/dev/null
+https_timeout_rc=$?
+set -e
+[ "$https_timeout_rc" = "3" ] || fail "https operation timeout rc"
+python3 - "$tmpdir/https-timeout.json" "$op32" <<'PY' || fail "https timeout json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["timed_out"] is True, r
+assert r["resume_command"].startswith("plak panel site-https-operation 32 %s" % sys.argv[2]), r
+PY
+./plak.sh panel site-https-operation 32 "$op32" --wait 20 --poll 1 --json > "$tmpdir/https-resumed.json" || fail "https operation resume"
+python3 - "$tmpdir/https-resumed.json" <<'PY' || fail "https resumed json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["https"]["operation"]["status"] == "active", r
+PY
+[ "$(https_posts_count)" = "$https_before" ] || fail "operation polling started a new issuance"
+
+# DNS-only diagnosis: origin certificate serves HTTPS, none issued yet on 32 pre-issue state is covered by issue flow above; failed operation is terminal
+set +e
+./plak.sh panel site-https-operation 33 op-33-old --wait 5 --poll 1 --json > "$tmpdir/https-failed.json" 2>/dev/null
+https_failed_rc=$?
+set -e
+[ "$https_failed_rc" = "1" ] || fail "failed operation rc"
+python3 - "$tmpdir/https-failed.json" <<'PY' || fail "failed operation json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["https"]["operation"]["status"] == "failed", r
+assert r["https"]["operation"]["error_code"] == "authorization_revoked", r
+PY
+
+./plak.sh panel site-https 32 > "$tmpdir/https32.txt" || fail "site-https dns-only show"
+grep -q "Visitors reach the origin directly (DNS-only)" "$tmpdir/https32.txt" || fail "dns-only diagnosis line"
+grep -q "Origin certificate: active" "$tmpdir/https32.txt" || fail "dns-only origin cert line"
+
+# reconnect-required: explained, and issuance is not even attempted
+./plak.sh panel site-https 33 > "$tmpdir/https33.txt" || fail "site-https reconnect show"
+grep -q "Reconnect required" "$tmpdir/https33.txt" || fail "reconnect explanation"
+https_before=$(https_posts_count)
+./plak.sh panel site-https-issue 33 --wait 0 2>"$tmpdir/https33.err" && fail "issue on reconnect-required site accepted"
+grep -qi "reconnect" "$tmpdir/https33.err" || fail "reconnect guidance"
+[ "$(https_posts_count)" = "$https_before" ] || fail "reconnect-required issuance attempted"
+
+# account-scoped issuance keeps the account in every request
+./plak.sh panel site-https-issue 32 --account 77 --wait 0 --json > "$tmpdir/https-acct.json" || fail "site-https-issue account"
+python3 - "$tmpdir/https-acct.json" <<'PY' || fail "https account json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["account_id"] == 77, r
+assert r["https"]["operation"]["status"] == "queued", r
+PY
+curl -fsS "$PANEL/__stats" | python3 -c '
+import json, sys
+posts = json.load(sys.stdin)["https_posts"]
+assert posts[-1]["path"] == "/api/v1/accounts/77/sites/32/https/operations", posts[-1]
+' || fail "https account path"
+
+# read-only token cannot start issuance (site 31: no operation in progress)
+seed_conn "ro-token"
+./plak.sh panel site-https-issue 31 --wait 0 2>"$tmpdir/https-ro.err" && fail "ro-token issuance accepted"
+grep -q "sites:write" "$tmpdir/https-ro.err" || fail "ro issuance guidance includes sites:write"
+seed_conn "infra-test-token"
+chmod 600 "$PLAK_HOME/connection.json"
 
 # --- read-only denied ---
 seed_conn "ro-token"
