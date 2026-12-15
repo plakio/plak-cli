@@ -68,8 +68,11 @@ panel starts the OAuth flow, keeps the tokens and answers authorize_url.
 Owner and scopes: connect, connections, authorization, zones and add are
 owner-only and need the domains:manage token scope. list and show need
 domains:read plus the domains.view grant; a member sees only delegated
-domains and may have no sites at all. Request both scopes when pairing
-with 'plak connect --domains' (or via Perfil > API Keys).
+domains and may have no sites at all. 'plak connect --domains' requests
+all five Dominios V1 scopes together (domains:manage, domains:read,
+domains:dns-write, domains:tls-write, domains:requests); the account
+owner approves the optional 'Domain access' checkbox while pairing, or
+the needed scopes can be ticked in Perfil > API Keys.
 
 DNS records (domains dns ...): reading needs domains:read + dns.view;
 writes need domains:dns-write plus the matching dns.create/dns.update/

@@ -30,6 +30,13 @@ plak_connect_normalize_url 'ftp://x' 2>/dev/null && fail "non-http accepted"
 [ "$(plak_connect_resolve_panel --panel 'https://staging.example/')" = "https://staging.example" ] || fail "explicit panel"
 PLAK_PANEL_DEV_URL="http://127.0.0.1:9" plak_connect_resolve_panel --dev >/dev/null || fail "dev resolve"
 
+# --- domain scope helpers: all five / partial / none + missing list ---
+[ "$(plak_connect_domains_granted '["user:read"]')" = "false" ] || fail "domains helper false"
+[ "$(plak_connect_domains_granted '["domains:read"]')" = "partial" ] || fail "domains helper partial"
+[ "$(plak_connect_domains_granted '["domains:manage","domains:read","domains:dns-write","domains:tls-write","domains:requests"]')" = "true" ] || fail "domains helper all"
+[ "$(plak_connect_domains_granted '')" = "null" ] || fail "domains helper unknown"
+[ "$(plak_connect_domains_missing '["domains:manage","domains:read"]')" = "domains:dns-write, domains:tls-write, domains:requests" ] || fail "domains missing helper"
+
 # --- secret never via argv ---
 ./plak.sh connect --manual --panel https://cloud.plak.io --token abc 2>/dev/null && fail "--token accepted"
 
@@ -37,6 +44,7 @@ PLAK_PANEL_DEV_URL="http://127.0.0.1:9" plak_connect_resolve_panel --dev >/dev/n
 cat > "$tmpdir/stub.py" <<'PY'
 import http.server, json
 DEFAULT_SCOPES = ["user:read", "ssh:authorize"]
+DOMAIN_SCOPES = ["domains:manage", "domains:read", "domains:dns-write", "domains:tls-write", "domains:requests"]
 state = {"polls": 0, "approved": False, "grant_billing": False, "grant_domains": False,
          "requested": [], "scopes": list(DEFAULT_SCOPES)}
 class H(http.server.BaseHTTPRequestHandler):
@@ -52,7 +60,7 @@ class H(http.server.BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
             abilities = body.get("abilities", [])
-            if abilities and not set(abilities) <= {"billing:request", "domains:manage", "domains:read"}:
+            if abilities and not set(abilities) <= {"billing:request", *DOMAIN_SCOPES}:
                 self._json(422, {"code": "validation.failed", "message": "Pairing scopes are panel-owned.", "hint": ""})
                 return
             state["requested"] = abilities
@@ -61,8 +69,8 @@ class H(http.server.BaseHTTPRequestHandler):
             state["scopes"] = list(DEFAULT_SCOPES)
             if "billing:request" in abilities and state["grant_billing"]:
                 state["scopes"].append("billing:request")
-            if {"domains:manage", "domains:read"} & set(abilities) and state["grant_domains"]:
-                for scope in ("domains:manage", "domains:read"):
+            if set(DOMAIN_SCOPES) & set(abilities) and state["grant_domains"]:
+                for scope in DOMAIN_SCOPES:
                     if scope in abilities:
                         state["scopes"].append(scope)
             self._json(201, {"pending_token": "test-pending-token",
@@ -227,7 +235,7 @@ PY
 printf 'bogus|token' | ./plak.sh connect --manual --panel "$PANEL" --token-stdin 2>/dev/null && fail "bogus accepted"
 ./plak.sh connect status >/dev/null || fail "good connection lost after bogus"
 
-# --- --domains granted: request domains:manage + domains:read at pairing ---
+# --- --domains granted: request all five Dominios V1 scopes at pairing ---
 ./plak.sh disconnect --yes >/dev/null || fail "disconnect before domains"
 curl -fsS "$PANEL/__grant-domains/1" >/dev/null || fail "grant domains mode"
 ./plak.sh connect --panel "$PANEL" --domains --no-open --poll 1 --wait 30 --json > "$tmpdir/domains-granted.json" || fail "domains granted connect"
@@ -236,14 +244,15 @@ import json, sys
 r = json.load(open(sys.argv[1]))
 assert r["connected"] is True, r
 assert r["domains_granted"] is True, r
-assert "domains:manage" in r["scopes"] and "domains:read" in r["scopes"], r
+expected = {"domains:manage", "domains:read", "domains:dns-write", "domains:tls-write", "domains:requests"}
+assert expected <= set(r["scopes"]), r
 assert "test-pending-token" not in open(sys.argv[1]).read()
 PY
 curl -fsS "$PANEL/__stats" > "$tmpdir/stats-domains.json"
 python3 - "$tmpdir/stats-domains.json" <<'PY' || fail "domains pairing request"
 import json, sys
 stats = json.load(open(sys.argv[1]))
-assert stats["requested"] == ["domains:manage", "domains:read"], stats
+assert stats["requested"] == ["domains:manage", "domains:read", "domains:dns-write", "domains:tls-write", "domains:requests"], stats
 PY
 ./plak.sh connect status --json > "$tmpdir/status-domains.json" || fail "domains status"
 python3 - "$tmpdir/status-domains.json" <<'PY' || fail "domains status json"
@@ -253,6 +262,41 @@ assert r["domains_granted"] is True, r
 PY
 ./plak.sh connect status > "$tmpdir/status-domains.txt" || fail "domains status text"
 grep -q "Domains: available" "$tmpdir/status-domains.txt" || fail "status domains text"
+
+# --- --billing --domains together: both panel checkboxes, all six requested ---
+./plak.sh disconnect --yes >/dev/null || fail "disconnect before billing+domains"
+curl -fsS "$PANEL/__grant/1" >/dev/null || fail "grant billing mode"
+./plak.sh connect --panel "$PANEL" --billing --domains --no-open --poll 1 --wait 30 --json > "$tmpdir/domains-billing.json" || fail "billing+domains connect"
+python3 - "$tmpdir/domains-billing.json" <<'PY' || fail "billing+domains json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["billing_granted"] is True and r["domains_granted"] is True, r
+assert "billing:request" in r["scopes"], r
+expected = {"domains:manage", "domains:read", "domains:dns-write", "domains:tls-write", "domains:requests"}
+assert expected <= set(r["scopes"]), r
+PY
+curl -fsS "$PANEL/__stats" > "$tmpdir/stats-domains-billing.json"
+python3 - "$tmpdir/stats-domains-billing.json" <<'PY' || fail "billing+domains request"
+import json, sys
+stats = json.load(open(sys.argv[1]))
+assert stats["requested"] == ["billing:request", "domains:manage", "domains:read", "domains:dns-write", "domains:tls-write", "domains:requests"], stats
+PY
+
+# --- --domains not granted by the owner: warn, keep connection, fallback ---
+./plak.sh disconnect --yes >/dev/null || fail "disconnect before domains denied"
+curl -fsS "$PANEL/__grant-domains/0" >/dev/null || fail "deny domains mode"
+./plak.sh connect --panel "$PANEL" --domains --no-open --poll 1 --wait 30 > "$tmpdir/domains-denied.txt" || fail "domains denied connect"
+grep -q "did not grant the domains scopes" "$tmpdir/domains-denied.txt" || fail "domains denied warning"
+grep -q "Domain access" "$tmpdir/domains-denied.txt" || fail "domains denied checkbox hint"
+grep -q "plak connect --manual --token-stdin" "$tmpdir/domains-denied.txt" || fail "domains denied fallback"
+./plak.sh connect status --json > "$tmpdir/status-domains-denied.json" || fail "denied domains status"
+python3 - "$tmpdir/status-domains-denied.json" <<'PY' || fail "denied domains status json"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["connected"] is True, r
+assert r["domains_granted"] is False, r
+assert "domains:manage" not in r["scopes"], r
+PY
 
 # --- HTML access page is detected, not treated as API ---
 source ./plak.sh >/dev/null

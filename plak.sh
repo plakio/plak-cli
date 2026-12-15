@@ -757,11 +757,14 @@ print("true" if "billing:request" in scopes else "false")
 '
 }
 
-# Estado de los scopes de dominios: true si están domains:manage y
-# domains:read, partial si falta alguno, false si no hay ninguno, null si el
-# panel no reportó scopes.
+# Scopes de dominios de Dominios V1: los pide 'plak connect --domains' al
+# pairing y el panel concede en la aprobación los que el dispositivo solicitó.
+PLAK_CONNECT_DOMAIN_SCOPES="domains:manage domains:read domains:dns-write domains:tls-write domains:requests"
+
+# Estado de los scopes de dominios: true si están los cinco, partial si solo
+# algunos, false si no hay ninguno, null si el panel no reportó scopes.
 plak_connect_domains_granted() {
-    PLAK_SCOPES="${1:-}" python3 -c '
+    PLAK_SCOPES="${1:-}" PLAK_DOMAIN_SCOPES="$PLAK_CONNECT_DOMAIN_SCOPES" python3 -c '
 import json, os
 raw = os.environ.get("PLAK_SCOPES", "")
 if not raw:
@@ -775,14 +778,33 @@ except Exception:
 if not isinstance(scopes, list):
     print("null")
     raise SystemExit(0)
-manage = "domains:manage" in scopes
-read = "domains:read" in scopes
-if manage and read:
-    print("true")
-elif manage or read:
-    print("partial")
-else:
+required = os.environ.get("PLAK_DOMAIN_SCOPES", "").split()
+present = [scope for scope in required if scope in scopes]
+if not present:
     print("false")
+elif len(present) == len(required):
+    print("true")
+else:
+    print("partial")
+'
+}
+
+# Scopes de dominios que faltan, separados por ", ". Vacío si están todos o
+# si el panel no reportó scopes.
+plak_connect_domains_missing() {
+    PLAK_SCOPES="${1:-}" PLAK_DOMAIN_SCOPES="$PLAK_CONNECT_DOMAIN_SCOPES" python3 -c '
+import json, os
+raw = os.environ.get("PLAK_SCOPES", "")
+if not raw:
+    raise SystemExit(0)
+try:
+    scopes = json.loads(raw)
+except Exception:
+    raise SystemExit(0)
+if not isinstance(scopes, list):
+    raise SystemExit(0)
+required = os.environ.get("PLAK_DOMAIN_SCOPES", "").split()
+print(", ".join(scope for scope in required if scope not in scopes))
 '
 }
 
@@ -10485,11 +10507,16 @@ it in the panel with 1 click. No secrets to copy by hand.
                 pairing keeps the default user:read + ssh:authorize +
                 sandboxes:read/write scopes. If the panel does not grant
                 billing:request, connect a manual API key.
-  --domains     Request domains:manage + domains:read when pairing so this
-                device can connect Cloudflare accounts and list domains
-                ('plak panel domains ...'). The account owner must grant
-                them in the panel; DNS/TLS writes and registrar requests
-                need their own scopes and are not included here.
+  --domains     Request every Dominios V1 scope when pairing:
+                domains:manage (connections, zones, claim/release),
+                domains:read (inventory, DNS/TLS/registrar reads),
+                domains:dns-write (zone DNS records), domains:tls-write
+                (zone TLS settings) and domains:requests (registrar
+                requests). The account owner approves the optional
+                "Domain access" checkbox in the panel; the granted
+                scopes are exactly those requested. Provider credentials
+                still never reach this machine and purchases are never
+                approved or paid by the CLI.
   --panel URL   Panel origin (default https://cloud.plak.io).
                 Use an explicit URL for staging/dev, e.g. http://127.0.0.1:8000.
   --dev         Shorthand for $PLAK_PANEL_DEV_URL (default http://127.0.0.1:8000).
@@ -10524,7 +10551,8 @@ plak_connect_status_cmd() {
     tmp=$(mktemp) || return 1
     if plak_connect_validate "$PLAK_SAVED_PANEL" "$PLAK_SAVED_TOKEN" "$cf_token" >"$tmp"; then
         user_json=$(cat "$tmp"); rm -f "$tmp"
-        local name email uid scopes_json billing_granted domains_granted scopes_text scopes_out="null"
+        local name email uid scopes_json billing_granted domains_granted domains_missing scopes_text scopes_out="null"
+        local domain_scopes_text="${PLAK_CONNECT_DOMAIN_SCOPES// /, }"
         name=$(plak_connect_json_get "$user_json" "data.name")
         email=$(plak_connect_json_get "$user_json" "data.email")
         uid=$(plak_connect_json_get "$user_json" "data.id")
@@ -10533,6 +10561,7 @@ plak_connect_status_cmd() {
         [ -n "$scopes_json" ] && scopes_out="$scopes_json"
         billing_granted=$(plak_connect_billing_granted "$scopes_json")
         domains_granted=$(plak_connect_domains_granted "$scopes_json")
+        domains_missing=$(plak_connect_domains_missing "$scopes_json")
         scopes_text=$(plak_connect_scopes_text "$scopes_json")
         if [ "$json" -eq 1 ]; then
             printf '{"connected":true,"panel_url":%s,"user":{"id":%s,"name":%s,"email":%s},"scopes":%s,"billing_granted":%s,"domains_granted":%s}\n' \
@@ -10549,9 +10578,9 @@ plak_connect_status_cmd() {
                 *) echo "Purchases: unknown (panel did not report scopes)." ;;
             esac
             case "$domains_granted" in
-                true) echo "Domains: available (domains:manage + domains:read)." ;;
-                partial) echo "Domains: partial (needs domains:manage + domains:read in Perfil > API Keys)." ;;
-                false) echo "Domains: not available (missing domains:manage/domains:read)." ;;
+                true) echo "Domains: available ($domain_scopes_text)." ;;
+                partial) echo "Domains: partial (missing: $domains_missing; grant them in Perfil > API Keys or pair with 'plak connect --domains')." ;;
+                false) echo "Domains: not available (missing: $domains_missing; pair with 'plak connect --domains' or grant them in Perfil > API Keys)." ;;
                 *) echo "Domains: unknown (panel did not report scopes)." ;;
             esac
         fi
@@ -10654,10 +10683,11 @@ plak_connect_manual() {
         return 1
     fi
     user_json=$(cat "$tmp"); rm -f "$tmp"
-    local scopes_json billing_granted domains_granted scopes_out="null"
+    local scopes_json billing_granted domains_granted domains_missing scopes_out="null"
     scopes_json=$(plak_connect_capabilities_json "$user_json")
     billing_granted=$(plak_connect_billing_granted "$scopes_json")
     domains_granted=$(plak_connect_domains_granted "$scopes_json")
+    domains_missing=$(plak_connect_domains_missing "$scopes_json")
     [ -n "$scopes_json" ] && scopes_out="$scopes_json"
     if ! plak_connect_save "$panel" "$token" "$user_json"; then
         plak_ui_error "Validated, but the credential could not be stored."
@@ -10677,6 +10707,10 @@ plak_connect_manual() {
         if [ "$billing_granted" = "false" ]; then
             echo "Note: this API key cannot request server purchases (missing billing:request)."
         fi
+        case "$domains_granted" in
+            false) echo "Note: this API key has no domain scopes; 'plak panel domains' will answer 403. Pair with 'plak connect --domains' or tick the Domains scopes in Perfil > API Keys." ;;
+            partial) echo "Note: this API key has only part of the domain scopes (missing: ${domains_missing:-?})." ;;
+        esac
     fi
 }
 
@@ -10709,14 +10743,15 @@ plak_connect_device() {
     fi
     local device_name="${HOSTNAME:-$(hostname 2>/dev/null || echo cli)}"
     local body pending approve_url code expires
-    body=$(PLAK_DEVICE="$device_name" PLAK_BILLING="$billing" PLAK_DOMAINS="$domains" python3 -c '
+    body=$(PLAK_DEVICE="$device_name" PLAK_BILLING="$billing" PLAK_DOMAINS="$domains" \
+        PLAK_DOMAIN_SCOPES="$PLAK_CONNECT_DOMAIN_SCOPES" python3 -c '
 import json, os
 doc = {"device_name": os.environ["PLAK_DEVICE"][:100]}
 abilities = []
 if os.environ.get("PLAK_BILLING") == "1":
     abilities.append("billing:request")
 if os.environ.get("PLAK_DOMAINS") == "1":
-    abilities.extend(["domains:manage", "domains:read"])
+    abilities.extend(os.environ.get("PLAK_DOMAIN_SCOPES", "").split())
 if abilities:
     doc["abilities"] = abilities
 print(json.dumps(doc))
@@ -10817,10 +10852,12 @@ print(json.dumps(doc))
         plak_ui_error "Could not persist the connection."
         return 1
     fi
-    local name scopes_json="${PLAK_SAVED_SCOPES_JSON:-}" billing_granted domains_granted scopes_out="null"
+    local name scopes_json="${PLAK_SAVED_SCOPES_JSON:-}" billing_granted domains_granted domains_missing scopes_out="null"
+    local domain_scopes_text="${PLAK_CONNECT_DOMAIN_SCOPES// /, }"
     [ -n "$scopes_json" ] && scopes_out="$scopes_json"
     billing_granted=$(plak_connect_billing_granted "$scopes_json")
     domains_granted=$(plak_connect_domains_granted "$scopes_json")
+    domains_missing=$(plak_connect_domains_missing "$scopes_json")
     name=$(plak_connect_json_get "$PLAK_SAVED_USER_JSON" "name")
     if [ "$json" -eq 1 ]; then
         printf '{"connected":true,"panel_url":%s,"scopes":%s,"billing_granted":%s,"domains_granted":%s}\n' \
@@ -10848,20 +10885,21 @@ FALLBACK
         if [ "$domains" -eq 1 ]; then
             case "$domains_granted" in
                 true)
-                    echo "domains:manage + domains:read granted: this connection can use 'plak panel domains ...'; provider authorization still happens in the browser."
+                    echo "$domain_scopes_text granted: this connection can use 'plak panel domains ...'; provider authorization still happens in the browser."
                     ;;
                 partial)
-                    echo "This connection has only part of the domains scopes (needs domains:manage + domains:read)."
+                    echo "This connection received only part of the domains scopes (missing: $domains_missing). Pair again with 'plak connect --domains' or grant them in Perfil > API Keys."
                     ;;
                 false)
-                    echo "This connection cannot manage domains: the panel did not grant domains:manage/domains:read."
+                    echo "This connection cannot use domain commands: the panel did not grant the domains scopes ($domain_scopes_text)."
+                    echo "Approve the optional 'Domain access' checkbox in the panel, pair again with 'plak connect --domains', or create a manual API key with:"
                     cat <<'FALLBACK'
-Create an API key with domains:manage and domains:read in Perfil > API Keys and run:
+  domains:manage, domains:read, domains:dns-write, domains:tls-write, domains:requests
   printf '%s\n' "$PLAK_API_KEY" | plak connect --manual --token-stdin
 FALLBACK
                     ;;
                 *)
-                    echo "The panel did not report scopes. If 'plak panel domains' returns 403, connect a manual API key with domains:manage + domains:read."
+                    echo "The panel did not report scopes. If 'plak panel domains' returns 403, approve 'Domain access' when pairing or connect a manual API key with domains:manage, domains:read, domains:dns-write, domains:tls-write and domains:requests."
                     ;;
             esac
         fi
@@ -12261,7 +12299,11 @@ Legacy create-server may answer purchase_required and points to the new flow.
 Panel domains (CLI-60): 'plak panel domains ...' connects provider
 accounts in the browser (owner + domains:manage), lists connections and
 zones, and claims domains into the selected account (domains:read to
-list/show, with delegated visibility for members). Domain routes only
+list/show, with delegated visibility for members). 'plak connect
+--domains' requests all five Dominios V1 scopes together (domains:manage,
+domains:read, domains:dns-write, domains:tls-write, domains:requests);
+the owner approves the optional 'Domain access' checkbox when pairing,
+or the scopes can be ticked in Perfil > API Keys. Domain routes only
 exist under /api/v1/accounts/{id}: without --account the personal
 organization from 'plak panel accounts' is resolved; connections are
 selected by numeric id, never by a similar alias name.
@@ -12818,8 +12860,11 @@ panel starts the OAuth flow, keeps the tokens and answers authorize_url.
 Owner and scopes: connect, connections, authorization, zones and add are
 owner-only and need the domains:manage token scope. list and show need
 domains:read plus the domains.view grant; a member sees only delegated
-domains and may have no sites at all. Request both scopes when pairing
-with 'plak connect --domains' (or via Perfil > API Keys).
+domains and may have no sites at all. 'plak connect --domains' requests
+all five Dominios V1 scopes together (domains:manage, domains:read,
+domains:dns-write, domains:tls-write, domains:requests); the account
+owner approves the optional 'Domain access' checkbox while pairing, or
+the needed scopes can be ticked in Perfil > API Keys.
 
 DNS records (domains dns ...): reading needs domains:read + dns.view;
 writes need domains:dns-write plus the matching dns.create/dns.update/

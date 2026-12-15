@@ -179,11 +179,14 @@ print("true" if "billing:request" in scopes else "false")
 '
 }
 
-# Estado de los scopes de dominios: true si están domains:manage y
-# domains:read, partial si falta alguno, false si no hay ninguno, null si el
-# panel no reportó scopes.
+# Scopes de dominios de Dominios V1: los pide 'plak connect --domains' al
+# pairing y el panel concede en la aprobación los que el dispositivo solicitó.
+PLAK_CONNECT_DOMAIN_SCOPES="domains:manage domains:read domains:dns-write domains:tls-write domains:requests"
+
+# Estado de los scopes de dominios: true si están los cinco, partial si solo
+# algunos, false si no hay ninguno, null si el panel no reportó scopes.
 plak_connect_domains_granted() {
-    PLAK_SCOPES="${1:-}" python3 -c '
+    PLAK_SCOPES="${1:-}" PLAK_DOMAIN_SCOPES="$PLAK_CONNECT_DOMAIN_SCOPES" python3 -c '
 import json, os
 raw = os.environ.get("PLAK_SCOPES", "")
 if not raw:
@@ -197,14 +200,33 @@ except Exception:
 if not isinstance(scopes, list):
     print("null")
     raise SystemExit(0)
-manage = "domains:manage" in scopes
-read = "domains:read" in scopes
-if manage and read:
-    print("true")
-elif manage or read:
-    print("partial")
-else:
+required = os.environ.get("PLAK_DOMAIN_SCOPES", "").split()
+present = [scope for scope in required if scope in scopes]
+if not present:
     print("false")
+elif len(present) == len(required):
+    print("true")
+else:
+    print("partial")
+'
+}
+
+# Scopes de dominios que faltan, separados por ", ". Vacío si están todos o
+# si el panel no reportó scopes.
+plak_connect_domains_missing() {
+    PLAK_SCOPES="${1:-}" PLAK_DOMAIN_SCOPES="$PLAK_CONNECT_DOMAIN_SCOPES" python3 -c '
+import json, os
+raw = os.environ.get("PLAK_SCOPES", "")
+if not raw:
+    raise SystemExit(0)
+try:
+    scopes = json.loads(raw)
+except Exception:
+    raise SystemExit(0)
+if not isinstance(scopes, list):
+    raise SystemExit(0)
+required = os.environ.get("PLAK_DOMAIN_SCOPES", "").split()
+print(", ".join(scope for scope in required if scope not in scopes))
 '
 }
 

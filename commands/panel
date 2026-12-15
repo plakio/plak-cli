@@ -72,7 +72,11 @@ Legacy create-server may answer purchase_required and points to the new flow.
 Panel domains (CLI-60): 'plak panel domains ...' connects provider
 accounts in the browser (owner + domains:manage), lists connections and
 zones, and claims domains into the selected account (domains:read to
-list/show, with delegated visibility for members). Domain routes only
+list/show, with delegated visibility for members). 'plak connect
+--domains' requests all five Dominios V1 scopes together (domains:manage,
+domains:read, domains:dns-write, domains:tls-write, domains:requests);
+the owner approves the optional 'Domain access' checkbox when pairing,
+or the scopes can be ticked in Perfil > API Keys. Domain routes only
 exist under /api/v1/accounts/{id}: without --account the personal
 organization from 'plak panel accounts' is resolved; connections are
 selected by numeric id, never by a similar alias name.

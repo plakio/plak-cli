@@ -104,7 +104,7 @@ plak panel domains dns list <domain> [--type T] [--name N] [--content C] [--page
 plak panel domains dns add <domain> --type T [fields] [--json]
 plak panel domains dns update <domain> <record-id> [fields] [--expected-json JSON|--expected-file FILE] [--json]
 plak panel domains dns del <domain> <record-id> [--yes] [--expected-json JSON|--expected-file FILE] [--json]
-plak connect --domains   # pair requesting domains:manage + domains:read
+plak connect --domains   # pair requesting all five Dominios V1 scopes
 ```
 
 - Domain routes only exist under `/api/v1/accounts/{id}`. With
@@ -117,7 +117,15 @@ plak connect --domains   # pair requesting domains:manage + domains:read
   and need the `domains:manage` token scope. `list`/`show` need
   `domains:read` plus the `domains.view` grant: the owner sees every
   claimed domain, a member sees only delegated domains (connection name
-  hidden, id shown) and needs no sites at all.
+  hidden, id shown) and needs no sites at all. `plak connect --domains`
+  requests all five Dominios V1 token scopes together (`domains:manage`,
+  `domains:read`, `domains:dns-write`, `domains:tls-write`,
+  `domains:requests`); on approval the panel shows an optional **Domain
+  access** checkbox with the requested scopes and grants exactly those.
+  The same five appear in **Perfil > API Keys** (Domains group) for
+  manual keys. `plak connect status` reports `domains_granted` as `true`
+  (all five), `"partial"` (some, listing the missing ones in human
+  output), `false` (none) or `null` (panel reported no scopes).
 - `--connection ID` is always the numeric domain-connection id from
   `domains connections`. Provider aliases are never matched by name:
   two similar aliases cannot be confused because a non-numeric
