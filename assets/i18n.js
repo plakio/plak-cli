@@ -299,7 +299,7 @@
     for (var j = 0; j < options.length; j++) {
       var active = options[j].getAttribute('data-lang-option') === current;
       options[j].classList.toggle('active', active);
-      options[j].setAttribute('aria-selected', active ? 'true' : 'false');
+      options[j].setAttribute('aria-pressed', active ? 'true' : 'false');
       var check = options[j].querySelector('.lang-check');
       if (check) check.style.visibility = active ? 'visible' : 'hidden';
     }
@@ -348,6 +348,13 @@
         var opening = menu.hidden;
         menu.hidden = !opening;
         this.setAttribute('aria-expanded', opening ? 'true' : 'false');
+        if (opening) menu.querySelector('[aria-pressed="true"]').focus();
+      });
+      var wrap = toggles[i].closest('[data-lang-wrap]') || toggles[i].parentElement;
+      wrap.addEventListener('focusout', function (event) {
+        if (this.contains(event.relatedTarget)) return;
+        this.querySelector('[data-lang-menu]').hidden = true;
+        this.querySelector('[data-lang-toggle]').setAttribute('aria-expanded', 'false');
       });
     }
     var options = document.querySelectorAll('[data-lang-option]');
@@ -360,7 +367,10 @@
         var toggle = wrap && wrap.querySelector('[data-lang-toggle]');
         var menu = wrap && wrap.querySelector('[data-lang-menu]');
         if (menu) menu.hidden = true;
-        if (toggle) toggle.setAttribute('aria-expanded', 'false');
+        if (toggle) {
+          toggle.setAttribute('aria-expanded', 'false');
+          toggle.focus();
+        }
       });
     }
     var selects = document.querySelectorAll('[data-lang-select]');
@@ -385,10 +395,11 @@
       });
       document.addEventListener('keydown', function (event) {
         if (event.key !== 'Escape') return;
-        var menus = document.querySelectorAll('[data-lang-menu]');
-        for (var i = 0; i < menus.length; i++) menus[i].hidden = true;
-        var toggles = document.querySelectorAll('[data-lang-toggle]');
-        for (var j = 0; j < toggles.length; j++) toggles[j].setAttribute('aria-expanded', 'false');
+        var toggle = document.querySelector('[data-lang-toggle][aria-expanded="true"]');
+        if (!toggle) return;
+        event.preventDefault();
+        toggle.click();
+        toggle.focus();
       });
     }
   }

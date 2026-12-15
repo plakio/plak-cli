@@ -242,10 +242,19 @@ delete; see [`docs/lookup.md`](docs/lookup.md) and
 sandbox with `plak sandbox link` and move content over HTTPS with
 `plak pull <site>` / `plak push <site>`.
 
-The local site dashboard is served at `https://plak.localhost` after install.
-Each site has a linkable detail view at `https://plak.localhost/#/site/<name>`
-showing its type, URL, path, size and links to open the site, log in, or reach
-Adminer and Mailpit; WordPress version and plugin counts load on demand.
+The local dashboard at `https://plak.localhost` shows the five most recently
+modified sites. Filtering searches **all** local sites. Open **Websites** to
+see the full list, then **Manage** to work on a single site. Use **…** for
+additional actions, including confirmed deletion.
+
+Site workspaces have their own addresses (`#/site/<name>`). The overview
+shows local paths, size, recent backups and links to WordPress or the static
+editor. Individual sections such as `#/site/<name>/logs` and
+`#/site/<name>/backups` can be bookmarked. WordPress details load on demand.
+
+Use **Ctrl/⌘ + K** to search. The **?** button opens keyboard preferences
+in both the dashboard and [Adminer](adminer-theme/README.md). Single-character
+shortcuts and sequences can be disabled separately on each origin.
 
 A WordPress site's detail view also manages plugins and themes: it lists name,
 version, status and available updates (special-casing must-use plugins and the

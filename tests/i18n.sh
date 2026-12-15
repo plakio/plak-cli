@@ -25,6 +25,8 @@ for key in (
     'Overview', 'Websites', 'Services', 'Add site', 'Language',
     'Plak local — sites', 'Invalid request.', 'Back to dashboard ↗',
     'create snapshot', 'refresh info', 'Delete this message?',
+    'Enable single-character shortcuts and sequences', 'Site section',
+    'Close navigation', 'Manage', 'More actions', 'Skip to content',
 ):
     for locale in ('es', 'pt', 'fr'):
         assert key in data[locale], (locale, key)

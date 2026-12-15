@@ -40,6 +40,32 @@ grep -vFx 'main "$@"' "$MAIN_SCRIPT" > "$OUTPUT_FILE"
         echo ""
     done
 
+    # Keep the dashboard and Adminer typography available offline. Both
+    # origins serve the same self-contained stylesheet, including the OFLs.
+    cat <<'FONT_HEADER'
+deploy_ui_fonts() {
+    local file="$1/plak-fonts.css"
+    cat > "$file.tmp" <<'PLAK_FONTS_EOF' || return 1
+/*
+FONT_HEADER
+    cat adminer-theme/fonts/OFL-DMSans.txt adminer-theme/fonts/OFL-IBMPlexMono.txt
+    echo '*/'
+    for font in dm-sans plex-400; do
+        case "$font" in
+            dm-sans) family="DM Sans"; weight="100 1000" ;;
+            plex-400) family="IBM Plex Mono"; weight=400 ;;
+        esac
+        printf '@font-face { font-family: "%s"; font-weight: %s; font-display: swap; src: url("data:font/woff2;base64,' "$family" "$weight"
+        base64 < "adminer-theme/fonts/$font.woff2" | tr -d '\r\n'
+        echo '") format("woff2"); }'
+    done
+    cat <<'FONT_FOOTER'
+PLAK_FONTS_EOF
+    mv "$file.tmp" "$file" || return 1
+}
+
+FONT_FOOTER
+
     echo "# --- Local i18n Assets ---"
     if [ ! -f assets/i18n.js ] || [ ! -f assets/lang/i18n.json ]; then
         echo "Error: local i18n assets are missing." >&2

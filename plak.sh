@@ -4425,6 +4425,7 @@ is_caddy_running() {
 deploy_adminer_theme() {
     local adminer_dir="${1:-$ADMINER_DIR}"
     mkdir -p "$adminer_dir"
+    deploy_ui_fonts "$adminer_dir" || return 1
 
     echo "⚙️ Writing Adminer entry point..."
     cat > "$adminer_dir/index.php" << 'ADMINER_INDEX_EOF'
@@ -4465,6 +4466,8 @@ function adminer_object() {
             echo "<link rel=\"icon\" type=\"image/png\" href=\"{$favicon}\" data-plak-favicon>\n";
             $init = "(function(){try{var s=localStorage.getItem('plak-adminer-theme');var t=(s==='dark'||s==='light')?s:'light';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();";
             echo "<script{$nonce}>{$init}</script>\n";
+            $fonts = @filemtime(__DIR__ . '/plak-fonts.css') ?: 1;
+            echo "<link rel='stylesheet' href='plak-fonts.css?v={$fonts}'>\n";
             $v = @filemtime(__DIR__ . '/adminer.js') ?: 1;
             echo "<script src='adminer.js?v={$v}'{$nonce}></script>\n";
             return true;
@@ -4997,7 +5000,7 @@ EOM
 create_gui_file() {
     echo "🎨 Creating Plak dashboard files..."
     deploy_i18n_assets "$GUI_DIR" || return 1
-    mkdir -p "$GUI_DIR"
+    deploy_ui_fonts "$GUI_DIR" || return 1
 
     # Both the first HTML response and the API need the same token. Generating
     # it only on the first API request left the already-rendered page with an
@@ -5484,20 +5487,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $response = ['success' => false, 'message' => 'Not a WordPress site.'];
                     break;
                 }
-                $info = ['wp_version' => null, 'plugins' => null, 'network' => null];
+                $info = ['wp_version' => null, 'plugins' => null, 'active_plugins' => null, 'themes' => null, 'users' => null, 'network' => null];
+                $wp = sprintf('HOME=%s %s wp %s ', escapeshellarg($user_home), escapeshellarg($plak_site_path), escapeshellarg($site_name));
                 $network_lines = []; $network_code = 0;
                 exec(sprintf('HOME=%s %s network %s --json 2>/dev/null', escapeshellarg($user_home), escapeshellarg($plak_site_path), escapeshellarg($site_name)), $network_lines, $network_code);
                 if ($network_code === 0) $info['network'] = json_decode(implode("\n", $network_lines), true);
                 $vp = []; $vrc = 0;
-                exec(sprintf('HOME=%s %s wp %s core version --skip-plugins --skip-themes 2>/dev/null', escapeshellarg($user_home), escapeshellarg($plak_site_path), escapeshellarg($site_name)), $vp, $vrc);
+                exec($wp . 'core version --skip-plugins --skip-themes 2>/dev/null', $vp, $vrc);
                 if ($vrc === 0 && !empty($vp[0])) {
                     $info['wp_version'] = trim($vp[0]);
                 }
                 $pl = []; $prc = 0;
-                exec(sprintf('HOME=%s %s wp %s plugin list --field=name --skip-plugins --skip-themes 2>/dev/null', escapeshellarg($user_home), escapeshellarg($plak_site_path), escapeshellarg($site_name)), $pl, $prc);
+                exec($wp . 'plugin list --field=status --skip-update-check --skip-plugins --skip-themes 2>/dev/null', $pl, $prc);
                 if ($prc === 0) {
-                    $names = array_filter(array_map('trim', $pl), fn($v) => $v !== '');
-                    $info['plugins'] = count($names);
+                    $statuses = array_filter(array_map('trim', $pl));
+                    $info['plugins'] = count($statuses);
+                    $info['active_plugins'] = count(array_intersect($statuses, ['active', 'active-network']));
+                }
+                foreach (['themes' => 'theme list --skip-update-check', 'users' => 'user list'] as $key => $list) {
+                    $lines = [];
+                    exec($wp . $list . ' --format=count --skip-plugins --skip-themes 2>/dev/null', $lines, $rc);
+                    $count = trim(implode('', $lines));
+                    if (!$rc && ctype_digit($count)) $info[$key] = (int) $count;
                 }
                 $response = ['success' => true, 'info' => $info];
             }
@@ -6447,6 +6458,67 @@ if (is_file($__plak_connect_file)) {
         }
     }
 }
+
+// Reuse the inbox for the site work page and the global dialog.
+function plak_site_mailbox() {
+?>
+    <template x-if="!mailSelected">
+        <div>
+            <div class="mail-controls">
+                <input type="search" class="log-search" x-model="mailSearch" @input.debounce.400ms="loadMail()" placeholder="search mail…" aria-label="Search mail" spellcheck="false" autocomplete="off" autocapitalize="off">
+                <label class="plain-toggle"><input type="checkbox" x-model="mailAutoRefresh">Auto-refresh</label>
+            </div>
+            <p class="comp-error" x-show="mailError" x-text="mailError" x-cloak></p>
+            <p class="comp-loading" x-show="mailOffline" x-cloak>Mailpit is not reachable. Start it with <code>plak install</code>.</p>
+            <ul class="mail-list" x-show="!mailOffline" x-cloak>
+                <template x-for="m in mailMessages" :key="m.id">
+                    <li class="mail-row" :class="{ unread: !m.read }">
+                        <button type="button" class="mail-open" @click="openMessage(m.id)">
+                            <span class="mail-from" x-text="m.from"></span>
+                            <span class="mail-subject" x-text="m.subject"></span>
+                            <span class="mail-snippet" x-text="m.snippet"></span>
+                        </button>
+                        <div class="mail-row-meta">
+                            <span class="comp-badge" x-show="m.site" x-cloak x-text="m.site"></span>
+                            <span class="comp-badge" x-show="m.attachments" x-cloak x-text="'📎 ' + m.attachments"></span>
+                            <span class="mail-date" x-text="m.created ? new Date(m.created).toLocaleString(locale || undefined) : ''"></span>
+                            <button type="button" class="site-action-btn" @click="toggleSeen(m)" x-text="m.read ? 'unread' : 'read'"></button>
+                            <button type="button" class="site-action-btn danger" @click="deleteMail(m.id)">delete</button>
+                        </div>
+                    </li>
+                </template>
+                <li class="empty" x-show="mailMessages.length === 0" x-cloak>No messages.</li>
+            </ul>
+            <p class="comp-hint" x-text="mailNote"></p>
+        </div>
+    </template>
+
+    <template x-if="mailSelected">
+        <div class="mail-detail">
+            <div class="mail-detail-head">
+                <button class="site-action-btn" @click="closeMessage()">← back</button>
+                <div class="mail-detail-subject" x-text="mailDetail ? mailDetail.subject : '…'"></div>
+            </div>
+            <p class="mail-detail-meta" x-show="mailDetail" x-cloak x-text="mailDetail && (mailDetail.from + '  →  ' + (mailDetail.to || []).join(', '))"></p>
+            <p class="comp-error" x-show="mailDetailError" x-text="mailDetailError" x-cloak></p>
+            <template x-if="mailDetail">
+                <div>
+                    <div class="mail-links" x-show="mailDetail.links && mailDetail.links.length" x-cloak>
+                        <template x-for="l in mailDetail.links" :key="l">
+                            <button type="button" class="console-hist-btn" @click="copyLink(l)" :title="'Copy ' + l" x-text="l"></button>
+                        </template>
+                    </div>
+                    <label class="plain-toggle mail-imgtoggle">
+                        <input type="checkbox" x-model="mailShowImages"> load remote images
+                    </label>
+                    <iframe class="mail-frame" title="Message body" sandbox="" referrerpolicy="no-referrer" :srcdoc="mailFrameHtml()" x-show="mailDetail.html" x-cloak></iframe>
+                    <pre class="console-out" x-show="!mailDetail.html" x-text="mailDetail.text"></pre>
+                </div>
+            </template>
+        </div>
+    </template>
+<?php
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -6471,1030 +6543,680 @@ if (is_file($__plak_connect_file)) {
             } catch (e) {}
         })();
     </script>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;450;500;550;600;650;700;750&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/plak-fonts.css?v=<?= (int) @filemtime(__DIR__ . '/plak-fonts.css') ?>">
     <script src="//unpkg.com/alpinejs" defer></script>
     <style>
-        *, *::before, *::after { box-sizing: border-box; }
-        html, body { margin: 0; padding: 0; }
-        html { background: #0e110f; }
-        html[data-theme="light"] { background: #f5f5f1; }
-
+        [x-cloak], [hidden] { display: none !important; }
+        html[data-i18n-pending] body { visibility: hidden; }
         :root {
-            --font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-            --font-serif: 'Fraunces', Georgia, serif;
-            --font-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
-            /* sRGB fallback first; browsers without oklch() support silently
-               drop the override on the next line and keep the hex value.
-               Without the fallback, the whole declaration would be invalid on
-               Firefox <113 / Chrome <111 / Safari <16.4 and --accent would be
-               unset — which reads as "transparent" for backgrounds and
-               "black" for SVG fills (hence the invisible add button and the
-               solid-black logo disc on older browsers). */
-            --accent: #2f36fa;
-            --accent: oklch(55% 0.18 255);
-            --accent-fg: #0a1a1c;
-            --radius-lg: 20px;
-            --radius-md: 10px;
-            --radius-pill: 999px;
-        }
-
-        html[data-theme="dark"], html:not([data-theme]) {
-            --bg: #0f1210;
-            --bg-sunk: #0b0e0c;
-            --panel: #181c19;
-            --panel-hover: #1e2320;
-            --panel-border: #252925;
-            --text: #edeee9;
-            --text-dim: #8a8e85;
-            --text-faint: #5d615a;
-            /* Dark-mode teal is brighter so it reads cleanly against the
-               warmer panel — matches the landing page palette. */
-            --accent: #2f36fa;
-            --accent: oklch(70% 0.15 255);
-            --pill-bg: #1e2320;
-            --pill-wp-bg: rgba(77, 176, 194, 0.18);
-            --pill-wp-bg: color-mix(in oklch, var(--accent) 18%, transparent);
-            --pill-wp-fg: #71c0ce;
-            --pill-wp-fg: color-mix(in oklch, var(--accent) 80%, white);
-            --pill-static-bg: #1e2320;
-            --pill-static-fg: #9a9d94;
-            --input-bg: #0b0e0c;
-            --danger: #d66a6a;
-            --shadow-lg: 0 28px 60px -24px rgba(0,0,0,0.7), 0 6px 16px -6px rgba(0,0,0,0.4);
-            color-scheme: dark;
-        }
-
-        html[data-theme="light"] {
-            --bg: #fbfaf7;
-            --bg-sunk: #f4f2ec;
-            --panel: #ffffff;
-            --panel-hover: #f6f4ee;
-            --panel-border: #e8e4da;
-            --text: #1a1c1b;
-            --text-dim: #6b6f6a;
-            --text-faint: #9a9d97;
-            /* White on teal reads stronger than the dark accent-fg does on
-               the lighter background — override just for light mode. */
-            --accent-fg: #ffffff;
-            --pill-bg: #f1ede5;
-            --pill-wp-bg: rgba(58, 151, 169, 0.14);
-            --pill-wp-bg: color-mix(in oklch, var(--accent) 14%, transparent);
-            --pill-wp-fg: #20535d;
-            --pill-wp-fg: color-mix(in oklch, var(--accent) 55%, black);
-            --pill-static-bg: #f1ede5;
-            --pill-static-fg: #8a8781;
-            --input-bg: #fbfaf7;
-            --danger: #b44848;
-            --shadow-lg: 0 24px 50px -24px rgba(20,28,30,0.18), 0 6px 16px -6px rgba(20,28,30,0.06);
+            --shadow: 0 12px 38px #0b1c4726;
+            --font: 'DM Sans',Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
+            --mono: 'IBM Plex Mono',ui-monospace,Menlo,monospace;
+            --blue: #3156f5;
+            --accent: #3156f5;
+            --blue-hover: #2345db;
+            --blue-link: #2345db;
+            --text: #17213a;
+            --sub: #5e6a80;
+            --muted: #626d80;
+            --bg: #fff;
+            --panel: #fff;
+            --side: #f8f9fc;
+            --soft: #f6f8fb;
+            --hover: #f2f5fa;
+            --active: #e9eeff;
+            --line: #edf0f4;
+            --border: #e4e7ed;
+            --control: #79859c;
+            --ok: #147347;
+            --warn: #a05b00;
+            --bad: #b52b43;
+            --input: #fff;
+            --env: #f3fdea;
+            --env-edge: #d2ecbc;
+            --env-dot: #74cc36;
+            --side-w: 238px;
+            --pad-x: 48px;
+            --pad-y: 40px;
+            --top: 68px;
+            --context: 30px;
             color-scheme: light;
         }
+        html[data-theme=dark] {
+            --blue: #4563e8;
+            --accent: #8aa2ff;
+            --blue-link: #a2b5ff;
+            --blue-hover: #4c69f0;
+            --bg: #000;
+            --panel: #0b0b0d;
+            --side: #050506;
+            --text: #fafafa;
+            --sub: #a3a3a3;
+            --muted: #9999a2;
+            --soft: #111114;
+            --hover: #18181b;
+            --active: #1a1a1d;
+            --line: #1b1b1e;
+            --border: #232327;
+            --control: #737781;
+            --ok: #78d6a4;
+            --warn: #e7c06a;
+            --bad: #ff8fa2;
+            --input: #0e0e10;
+            --env: #0f1a0c;
+            --env-edge: #22331a;
+            --env-dot: #aeea6f;
+            color-scheme: dark;
+        }
+        * { box-sizing: border-box; }
+        html { background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; scroll-padding-block-start: calc(var(--context) + var(--top) + 10px); }
+        body { margin: 0; font: 13px/1.5 var(--font); }
+        button, input, select, textarea { appearance: none; font: inherit; color: inherit; margin: 0; }
+        button, select, a { cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+        button { padding: 0; line-height: inherit; background: none; border: none; }
+        button:disabled { cursor: not-allowed; opacity: .45; }
+        input[type=checkbox] { appearance: auto; cursor: pointer; width: 15px; height: 15px; accent-color: var(--blue); vertical-align: middle; }
+        a { color: inherit; text-decoration: none; }
+        :is(button,a,input,select,textarea,[tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        :is(button,a) { transition: background .12s,border-color .12s,color .12s; }
+        h1, h2, h3, h4, p, pre, dl, dd { margin: 0; }
+        h1 { font-size: 30px; line-height: 1.2; letter-spacing: -.045em; font-weight: 700; overflow-wrap: anywhere; }
+        h2 { font-size: 18px; font-weight: 650; letter-spacing: -.025em; line-height: 1.4; }
+        h3 { font-size: 16px; letter-spacing: -.02em; font-weight: 650; }
+        p, .muted, small, dt { color: var(--sub); }
+        p { line-height: 1.6; }
+        small { font-size: 12px; }
+        code, pre, kbd { font: 12px/1.5 var(--mono); }
+        strong, b { font-weight: 650; }
+        .sr { position: absolute; clip-path: inset(50%); height: 1px; width: 1px; overflow: hidden; white-space: nowrap; }
+        .inline, .head-actions { display: flex; gap: 9px; align-items: center; }
 
-        body {
-            background: var(--bg);
-            color: var(--text);
-            font-family: var(--font-sans);
-            font-size: 15px;
-            line-height: 1.5;
-            min-height: 100vh;
-            padding: 2.5rem 1.25rem 4rem;
-            -webkit-font-smoothing: antialiased;
-            font-feature-settings: "ss01", "cv11";
+        .icon-btn, .top-icon, .theme-btn, .copy { border-radius: 6px; display: inline-grid; width: 34px; height: 34px; place-items: center; color: var(--sub); flex: none; border: 1px solid transparent; }
+        :is(.icon-btn,.top-icon,.theme-btn):hover { color: var(--text); background: var(--hover); border-color: var(--border); }
+        .icon-btn[aria-expanded=true], .icon-btn:focus-visible { background: var(--active); color: var(--accent); }
+        .icon-btn.danger:hover { color: var(--bad); }
+        .copy { height: 28px; width: 28px; color: var(--muted); }
+        .copy .icon { width: 15px; height: 15px; }
+        .copy:hover { background: var(--active); color: var(--blue-link); border-color: transparent; }
+        .btn, .pill, .site-action-btn { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 0 14px; min-height: 40px; display: inline-flex; align-items: center; gap: 8px; justify-content: center; font: 650 13px/1 var(--font); white-space: nowrap; }
+        .btn:hover, .pill:hover, .site-action-btn:hover { background: var(--hover); border-color: var(--control); }
+        .btn.small, .site-action-btn, .pill { gap: 7px; padding: 0 11px; font: 650 12px/1.1 var(--font); min-height: 34px; }
+        .btn.small .icon { width: 14px; height: 14px; }
+        .btn.primary, .pill.primary, .site-action-btn.primary { background: var(--blue); border-color: var(--blue); color: white; }
+        .btn.primary:hover, .pill.primary:hover, .site-action-btn.primary:hover { background: var(--blue-hover); border-color: var(--blue-hover); }
+        .btn.outline { border-color: color-mix(in srgb,var(--text) 16%,var(--border)); }
+        .btn.outline:hover { border-color: color-mix(in srgb,var(--text) 30%,var(--border)); }
+        .btn.soft { border-color: color-mix(in srgb,var(--blue) 32%,var(--border)); background: color-mix(in srgb,var(--blue) 9%,var(--panel)); color: var(--blue-link); }
+        .btn.soft:hover { background: color-mix(in srgb,var(--blue) 14%,var(--panel)); border-color: var(--blue); }
+        .link, .row-link { font-weight: 600; color: var(--blue-link); display: inline-flex; align-items: center; gap: 7px; min-height: 32px; white-space: nowrap; }
+        .link:hover, .row-link:hover, .host:hover { text-decoration: underline; text-underline-offset: 3px; }
+        .link .icon, .row-link .icon { width: 15px; height: 15px; }
+        .status, .mcp { display: inline-flex; align-items: center; gap: 7px; color: var(--ok); font-weight: 600; font-size: 12px; }
+        .status::before, .mcp i { content: ''; background: currentColor; width: 7px; height: 7px; border-radius: 50%; flex: none; }
+        .token { border-radius: 4px; border: 1px solid var(--border); padding: 4px 7px; color: var(--sub); font: 500 11px/1.3 var(--mono); white-space: nowrap; }
+        .token.wp { color: var(--sub); background: color-mix(in srgb,var(--blue) 5%,var(--panel)); }
+        button.token:hover { color: var(--accent); border-color: var(--accent); }
+        .mcp { font: 500 11px var(--mono); gap: 4px; }
+        .mcp i { width: 5px; height: 5px; }
+
+        .local-context { position: sticky; top: 0; z-index: 60; display: flex; align-items: center; gap: 10px; height: var(--context); padding: 0 16px; background: var(--env); border-bottom: 1px solid var(--env-edge); font: 11px/1.4 var(--mono); white-space: nowrap; }
+        .ctx-host, .ctx-local { font-weight: 600; }
+        .ctx-local, .ctx-services, .ctx-svc { display: inline-flex; align-items: center; gap: 6px; }
+        .ctx-local { letter-spacing: .06em; }
+        .ctx-dot { width: 7px; height: 7px; background: var(--env-dot); box-shadow: 0 0 0 3px color-mix(in srgb,var(--env-dot) 19%,transparent); border-radius: 50%; }
+        .ctx-sep, .ctx-services { color: var(--sub); }
+        .ctx-services { gap: 15px; }
+        .ctx-svc::before { content: ''; width: 5px; height: 5px; background: var(--ok); border-radius: 50%; }
+        .ctx-svc:hover, .ctx-link:hover { color: var(--blue-link); text-decoration: underline; }
+        .ctx-link { margin-left: auto; color: var(--blue-link); font: 600 12px var(--font); line-height: 28px; }
+
+        .app { display: grid; grid-template-columns: var(--side-w) minmax(0,1fr); min-height: calc(100vh - var(--context)); min-height: calc(100dvh - var(--context)); }
+        .sidebar { position: sticky; top: var(--context); z-index: 35; height: calc(100vh - var(--context)); height: calc(100dvh - var(--context)); display: flex; flex-direction: column; background: var(--side); overflow: auto; border-right: 1px solid var(--border); scroll-padding-block: 6px; }
+        .sidebar-brand { display: flex; gap: 10px; align-items: center; height: 79px; padding: 0 23px; border-bottom: 1px solid var(--border); flex: none; }
+        .brand-cloud { width: 48px; aspect-ratio: 375/156; flex: none; }
+        html:not([data-theme=dark]) .brand-cloud { color: #2f36fa; }
+        .icon, .side-link > svg, .top-search svg { display: inline-block; vertical-align: middle; flex: none; width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+        .theme-btn svg { width: 18px; height: 18px; }
+        html[data-theme=dark] .icon-moon, html:not([data-theme=dark]) .icon-sun { display: none; }
+        .ctx-svc { min-height: 24px; }
+        .ctx-svc.is-stopped::before { background: var(--warn); }
+        .ctx-svc.is-unknown::before { background: var(--muted); }
+        .ctx-host, .workspace-meta span { overflow-wrap: anywhere; }
+        .workspace-meta { min-width: 0; overflow-wrap: normal; }
+        .workspace-meta .port { display: inline; white-space: nowrap; }
+        .sidebar-brand:focus-visible, .editor-segment button:focus-visible { outline-offset: -3px; }
+        .sidebar { overscroll-behavior: contain; }
+        .brand-name { font: 750 24px/1 var(--font); letter-spacing: -.08em; white-space: nowrap; }
+        .brand-name b { color: var(--accent); font-weight: 750; }
+        .product-pill, .side-count { color: var(--muted); font: 500 10px/1.35 var(--mono); margin-left: auto; }
+        .product-pill { border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; }
+        .theme-line { height: 3px; background: linear-gradient(90deg,#2f55f2 86%,#9ce968 86%); flex: none; }
+        .sidebar-nav { flex: 1 0 auto; padding-bottom: 8px; scrollbar-width: thin; }
+        .side-label { font-size: 12px; line-height: 18px; color: var(--muted); font-weight: 600; letter-spacing: .01em; padding: 16px 23px 6px; }
+        .side-nav { display: grid; gap: 1px; padding-inline: 11px; }
+        .side-link { display: flex; gap: 11px; align-items: center; text-align: left; font-weight: 520; min-height: 39px; padding: 9px 13px; border-radius: 6px; width: 100%; color: var(--text); }
+        .side-link .icon { width: 17px; height: 17px; stroke-width: 1.7; }
+        .side-link:hover, .workspace-card:hover, .subnav a:hover { background: var(--hover); color: var(--text); }
+        .side-link.active { background: var(--active); color: var(--accent); box-shadow: inset 3px 0 var(--accent); font-weight: 700; }
+        .side-link.active .side-count { color: inherit; }
+        .nav-end { margin-left: auto; color: var(--muted); font-size: 13px; }
+        .nav-end .icon { width: 13px; height: 13px; }
+        .sidebar-foot { margin-top: auto; flex: none; border-top: 1px solid var(--border); padding: 10px 11px; }
+        .sidebar-foot .side-link { color: var(--sub); }
+        .workspace-card { display: flex; align-items: center; gap: 10px; padding: 13px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); margin: 4px 2px 10px; }
+        .workspace-meta b { display: block; font-size: 12px; }
+        .workspace-meta span { display: block; margin-top: 2px; color: var(--sub); font: 11px/1.5 var(--mono); }
+        .workspace-chev { color: var(--muted); margin-left: auto; }
+        .workspace-avatar, .top-avatar { width: 30px; height: 30px; border-radius: 50%; flex: none; display: grid; place-items: center; background: #dfe8ff; color: #2d4db0; border: 1px solid #bbcaf5; font-size: 11px; font-weight: 750; }
+        html[data-theme=dark] :is(.workspace-avatar,.top-avatar) { background: #1d1d22; color: #f4f4f5; border-color: #34343a; }
+        .workspace { min-width: 0; }
+
+        .topbar, .crumbs, .top-actions, .top-search { display: flex; align-items: center; }
+        .topbar { height: var(--top); position: sticky; top: var(--context); z-index: 15; justify-content: space-between; gap: 12px; padding: 0 40px; background: var(--panel); border-bottom: 1px solid var(--border); }
+        .crumbs { gap: 11px; color: var(--sub); min-width: 0; white-space: nowrap; }
+        .crumbs b, .crumbs a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .crumbs b { color: var(--text); font-weight: 650; }
+        .crumbs a { flex-shrink: 0; }
+        .crumbs a:hover { color: var(--accent); text-decoration: underline; }
+        .top-actions { gap: 9px; flex: none; }
+        .top-search { height: 39px; min-width: 246px; border: 1px solid var(--control); background: var(--soft); color: var(--sub); padding: 0 11px; border-radius: 7px; gap: 10px; }
+        .top-search:hover { border-color: var(--control); }
+        .top-search kbd { margin-left: auto; color: var(--muted); font-size: 11px; }
+        .lang-btn { display: inline-flex; justify-content: center; gap: 5px; width: 44px; }
+        .lang-btn svg { width: 15px; height: 15px; }
+        .lang-code { font: 600 11px var(--mono); }
+        .mobile-menu, .sidebar-backdrop { display: none; }
+
+        .main { width: 100%; margin-inline: auto; min-width: 0; padding: var(--pad-y) var(--pad-x) 60px; }
+        .main:focus { outline: none; }
+        .main.overview { max-width: 1490px; }
+        .page-head, .section-head, .box-head, .table-footer, .list-line, .toolbar, .filters { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+        .page-head { align-items: flex-start; margin-bottom: 32px; gap: 22px; }
+        .page-head p { margin-top: 8px; }
+        .page-head>div:first-child { min-width: 0; }
+        .head-actions { flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+        .head-actions .btn { min-height: 40px; }
+
+        .stats { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 15px; margin-bottom: 32px; }
+        .stat { display: block; text-align: left; padding: 20px 23px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); min-height: 125px; }
+        button.stat:hover { background: var(--hover); border-color: color-mix(in srgb,var(--blue) 32%,var(--border)); }
+        .stat-top { display: flex; align-items: center; justify-content: space-between; gap: 5px; color: var(--sub); font-size: 12px; font-weight: 600; }
+        .stat-top .icon { width: 19px; height: 19px; color: var(--muted); stroke-width: 1.6; }
+        .stat-n, .stat-cap { display: block; }
+        .stat-n { margin: 9px 0 4px; font: 500 33px/1.2 var(--mono); letter-spacing: -.05em; font-variant-numeric: tabular-nums; }
+        .stat-cap { color: var(--muted); font-size: 12px; }
+        .section-head { margin-bottom: 15px; min-height: 32px; }
+        .section-head .link { font-size: 12px; }
+        .toolbar { flex-wrap: wrap; gap: 12px 18px; margin-bottom: 14px; }
+        .filters { justify-content: flex-start; flex-wrap: wrap; gap: 10px; max-width: 100%; }
+        .toolbar-end { margin-left: auto; gap: 14px; }
+        input:not([type=checkbox]), select { min-width: 0; max-width: 100%; border: 1px solid var(--control); height: 40px; background: var(--input); border-radius: 6px; padding: 0 12px; font-size: 13px; }
+        input::placeholder { color: var(--muted); opacity: 1; }
+        input:not([type=checkbox]):focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+        input.has-value, select.has-value, .finder>input.has-value { border-color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
+        select { padding-right: 34px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%23727e94' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-size: 14px 14px; background-position: right 10px center; background-repeat: no-repeat; }
+        select option { color: var(--text); background: var(--panel); }
+        #siteKind { width: 190px; }
+        .finder, .sort { display: block; position: relative; min-width: 0; }
+        .finder { width: 270px; max-width: 100%; }
+        .finder .icon, .sort .icon { position: absolute; pointer-events: none; top: 50%; left: 11px; transform: translateY(-50%); color: var(--muted); }
+        .finder input[type=search], .sort select { width: 100%; padding-inline: 35px 10px; }
+        .sort select { padding-right: 29px; border-color: var(--control); font-size: 12px; font-weight: 550; min-width: 130px; height: 35px; }
+        .clear { color: var(--blue-link); font-size: 13px; padding-inline: 4px; }
+
+        .table-wrap { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); max-width: 100%; }
+        table { border-collapse: collapse; width: 100%; text-align: left; font-size: 13px; }
+        th { padding: 13px 18px; color: var(--sub); font: 600 12px/1.4 var(--font); vertical-align: middle; border-bottom: 1px solid var(--border); background: var(--soft); white-space: nowrap; }
+        td { vertical-align: middle; padding: 14px 18px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+        tbody tr:last-child td { border-bottom: 0; }
+        tbody tr:is(:hover,:focus-within) { background: var(--hover); }
+        tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--active); }
+        tbody .site-row { cursor: pointer; }
+        .site-table { table-layout: fixed; }
+        .site-table th:first-child { border-radius: 8px 0 0; }
+        .site-table th:last-child { border-radius: 0 8px 0 0; }
+        .site-table .host { min-height: 24px; }
+        .host .site-domain { min-width: 0; }
+        mark { background: var(--active); color: var(--blue-link); }
+        .more-wrap { position: relative; }
+        .row-menu { position: absolute; z-index: 5; top: calc(100% + 4px); right: -64px; width: min(230px, 78vw); padding: 5px; max-height: calc(100dvh - var(--context) - var(--top) - 12px); overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); }
+        .row-menu :is(a,button) { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 37px; padding: 8px; text-align: left; border-radius: 6px; }
+        .row-menu :is(a,button):hover { background: var(--hover); }
+        .row-menu .danger { border-top: 1px solid var(--border); }
+        .danger, .status.stopped { color: var(--bad); }
+        .btn.destructive { color: #fff; background: #b52b43; border-color: #b52b43; }
+        .status.unknown { color: var(--sub); }
+        .new-site-alert { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; padding: 12px; background: var(--env); border: 1px solid var(--env-edge); border-radius: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+        .new-site-alert-text { flex: 1; }
+        .new-site-alert-close { font-size: 18px; width: 32px; height: 32px; }
+        .site-table th:first-child { width: 33%; }
+        .site-table th:nth-child(2) { width: 19%; }
+        .site-table th:nth-child(3) { width: 15%; }
+        .site-table th:nth-child(4) { width: 11%; }
+        .site-table td { padding-block: 14px; }
+        .host { display: inline-flex; align-items: center; max-width: 100%; font-size: 14px; font-weight: 700; text-align: left; overflow-wrap: anywhere; }
+        .host .icon { margin-left: 5px; color: var(--muted); width: 13px; height: 13px; vertical-align: -1px; }
+        .host:hover, .host:hover .icon { color: var(--blue-link); }
+        .file-path { display: flex; align-items: center; margin-top: 2px; gap: 4px; min-height: 24px; font: 11px var(--mono); color: var(--muted); }
+        .file-path span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .file-path .copy { margin: -2px 0; }
+        .date-cell, .size-cell { color: var(--sub); white-space: nowrap; font-size: 12px; }
+        .size-cell { font-family: var(--mono); font-size: 11.5px; }
+        .row-ctl .inline { gap: 6px; justify-content: flex-end; }
+        .row-link { color: var(--sub); font-size: 12px; gap: 5px; }
+        .row-link:hover { color: var(--blue-link); }
+        .row-ctl .icon-btn { width: 30px; }
+        .table-footer { color: var(--muted); margin-top: 16px; font-size: 12px; flex-wrap: wrap; }
+        .refresh { display: flex; align-items: center; color: var(--sub); gap: 10px; min-height: 30px; }
+        .refresh:hover { color: var(--accent); }
+        .refresh .icon { width: 15px; height: 15px; }
+        .empty { text-align: center; border: 1px solid var(--border); background: var(--panel); border-radius: 8px; padding: 44px 20px; }
+        .empty h2 { margin-top: 10px; }
+        .empty p { margin-top: 5px; }
+        .empty .btn { margin-top: 16px; }
+        .empty .icon { width: 26px; height: 26px; color: var(--muted); }
+
+        .detail-layout { display: grid; grid-template-columns: 190px minmax(0,1fr); gap: 32px; }
+        .subnav { display: grid; gap: 3px; align-content: start; }
+        .subnav a { padding: 11px 12px; text-align: left; font-size: 13px; font-weight: 520; color: var(--sub); border-radius: 5px; }
+        .subnav a[aria-current=page] { color: var(--blue-link); background: var(--active); font-weight: 700; }
+        .sections-select { display: none; }
+        .detail-content { min-width: 0; }
+        .summary { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr); overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: var(--soft); margin: 0 0 22px; }
+        .summary>div { padding: 14px 16px; }
+        .summary>div+div, .numbers>div { border-left: 1px solid var(--border); }
+        :is(.summary,.numbers)>div>span { display: block; font: 600 12px/1.4 var(--font); color: var(--sub); }
+        :is(.summary,.numbers) b { display: block; overflow-wrap: anywhere; margin-top: 4px; font-size: 15px; font-variant-numeric: tabular-nums; }
+        .numbers { display: grid; grid-template-columns: repeat(3,1fr); margin-block: 19px; row-gap: 15px; }
+        .numbers>div { padding: 3px 12px; }
+        .numbers b { font-size: 21px; line-height: 1.4; letter-spacing: -.03em; font-weight: 600; }
+        .info-layout { display: grid; grid-template-columns: minmax(0,1fr) clamp(215px,25%,284px); gap: 16px; }
+        .box-list { display: grid; min-width: 0; align-content: start; gap: 16px; }
+        .box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 21px 23px; min-width: 0; }
+        .box.compact { padding: 18px 17px; }
+        .box-head { gap: 8px; flex-wrap: wrap; }
+        .box-head .link { font-size: 12px; }
+        .meta { display: flex; align-items: center; gap: 7px; margin-top: 12px; color: var(--sub); font-size: 12px; }
+        .access { display: grid; gap: 10px; margin-top: 15px; font-size: 12px; }
+        .access>div { display: grid; grid-template-columns: minmax(85px,22%) minmax(0,1fr); gap: 6px; align-items: center; }
+        .access dd { display: flex; align-items: center; justify-content: space-between; gap: 7px; min-height: 28px; }
+        .access code { font-size: 11.5px; overflow-wrap: anywhere; }
+        .quick { margin-top: 10px; display: grid; }
+        .quick button { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; padding: 8px 3px; text-align: left; font-weight: 550; }
+        .quick .icon { width: 14px; height: 14px; color: var(--muted); }
+        .quick button+button { border-top: 1px solid var(--border); }
+        .quick button:is(:hover,:focus-visible) { color: var(--blue-link); background: var(--hover); }
+        .notice { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ok); font-weight: 550; }
+        .list-line { padding-block: 13px; line-height: 1.4; }
+        .list-line+ .list-line { border-top: 1px solid var(--line); }
+        .list-line:last-child { padding-bottom: 0; }
+        .list-line small { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
+        .list-line>div:first-child { overflow-wrap: anywhere; }
+        .console { font: 12px/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--soft); border: 1px solid var(--border); border-radius: 6px; padding: 14px; margin-block: 15px; }
+
+        .service-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 16px; margin-bottom: 22px; }
+        .service-grid .box { padding-inline: 17px; }
+        .service-grid .access>div { grid-template-columns: minmax(60px,24%) minmax(0,1fr); }
+        .service-grid .access dd code { font-size: 11px; }
+        .service-grid h2 .icon { color: var(--accent); width: 20px; height: 20px; }
+        .service-grid p { margin-top: 4px; font-size: 12px; }
+        .service-grid .access { border-block: 1px solid var(--line); padding-block: 12px; gap: 4px; }
+        .note { font-size: 12px; }
+
+        @media (max-width: 1330px) {
+            .site-table th:first-child { width: auto; }
+            .site-table th:nth-child(2) { width: 160px; }
+            .site-table th:nth-child(3) { width: 130px; }
+            .site-table th:nth-child(4) { width: 98px; }
+            .site-table th:last-child { width: 235px; }
+            .site-table :is(td,th) { padding-inline: 13px; }
+
+            .detail-layout { gap: 23px; grid-template-columns: 166px minmax(0,1fr); }
+            .info-layout { grid-template-columns: minmax(0,1fr) 212px; }
         }
 
-        .wrap { max-width: 820px; margin: 0 auto; }
+        @media (max-width: 1180px) {
+            :root {
+                --side-w: 205px;
+                --pad-x: 29px;
+                --pad-y: 34px;
+            }
+            .topbar { padding-inline: 24px; }
+            .top-search { min-width: 0; }
+            .top-search kbd { display: none; }
+            .top-search span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+            .sidebar-brand { padding-inline: 18px; gap: 9px; }
+            .brand-cloud { width: 42px; }
+            .workspace-card { padding: 10px; gap: 8px; }
+            .workspace-meta span { font-size: 10px; }
+            .side-link { font-size: 12.5px; }
+            .info-layout { grid-template-columns: 1fr; }
+            .info-layout .box-list { display: contents; }
+            .db-access { display: grid; grid-row: 2; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 3px 6px; }
+            .db-access .box-head { display: contents; }
+            .db-access .meta { margin-top: 0; }
+            .db-access .btn { grid-area: 1/2/3/3; }
 
-        /* Top nav */
-        .nav { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2rem; }
-        .logo { display: inline-flex; align-items: center; gap: 12px; color: var(--text); text-decoration: none; font-weight: 600; font-size: 1.05rem; letter-spacing: -0.01em; }
-        /* Brand mark: plak/bay silhouette in a circle. Classes are scoped to
-           .logo-mark so they don't collide with unrelated elements. Colors
-           are driven by CSS variables with sensible defaults, so each theme
-           can override individual layers without touching the inline SVG. */
-        /* Each layer gets a pair of declarations — the sRGB hex applies
-           everywhere, then the oklch override kicks in on browsers that
-           understand it. Without the fallback, unsupported oklch() in a
-           var() default makes the whole `fill`/`stroke` declaration invalid
-           and SVG falls back to fill:black (which is what produces the
-           solid-black disc + missing layers on Firefox <113). */
-        .logo-mark { width: 34px; height: 34px; display: block; flex-shrink: 0; }
-        .logo-mark .disc    { fill: var(--mark-disc, #f6f1e8); fill: var(--mark-disc, oklch(96% 0.015 85)); }
-        .logo-mark .water   { fill: var(--mark-water, #2f36fa); fill: var(--mark-water, oklch(55% 0.18 255)); }
-        .logo-mark .land    { fill: var(--mark-land, #8bb382); fill: var(--mark-land, oklch(72% 0.10 150)); }
-        .logo-mark .horizon { stroke: var(--mark-horizon, #1c4c58); stroke: var(--mark-horizon, oklch(35% 0.08 190)); fill: none; }
-        .logo-mark .wave    { stroke: var(--mark-wave, #1c4c58); stroke: var(--mark-wave, oklch(35% 0.08 190)); fill: none; }
-        .logo-mark .ring    { stroke: var(--mark-ring, #1c4c58); stroke: var(--mark-ring, oklch(35% 0.08 190)); fill: none; stroke-width: 3; }
-        html[data-theme="dark"] .logo-mark {
-            --mark-disc:    #2b2925;
-            --mark-disc:    oklch(22% 0.01 85);
-            --mark-land:    #6a9d70;
-            --mark-land:    oklch(64% 0.09 150);
-            --mark-ring:    rgba(237, 238, 233, 0.72);
-            --mark-ring:    color-mix(in oklab, var(--text) 72%, transparent);
-            --mark-horizon: rgba(237, 238, 233, 0.72);
-            --mark-horizon: color-mix(in oklab, var(--text) 72%, transparent);
-            --mark-wave:    rgba(237, 238, 233, 0.65);
-            --mark-wave:    color-mix(in oklab, var(--text) 65%, transparent);
-        }
-        /* Square icon button that cross-fades a moon (light mode) with a sun
-           (dark mode). Both SVGs are stacked absolutely so the button size
-           stays constant during the transition. */
-        .theme-btn { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 7px; border: 1px solid var(--panel-border); color: var(--text-dim); background: var(--panel); cursor: pointer; padding: 0; position: relative; flex: none; transition: border-color 120ms, background 120ms, color 120ms; }
-        .theme-btn:hover { color: var(--text); background: var(--bg-sunk); }
-        .theme-btn svg { width: 15px; height: 15px; position: absolute; transition: opacity 200ms ease, transform 300ms ease; }
-        .theme-btn .icon-sun  { opacity: 0; transform: rotate(-40deg) scale(0.7); }
-        .theme-btn .icon-moon { opacity: 1; transform: rotate(0) scale(1); }
-        html[data-theme="dark"] .theme-btn .icon-sun  { opacity: 1; transform: rotate(0) scale(1); }
-        html[data-theme="dark"] .theme-btn .icon-moon { opacity: 0; transform: rotate(40deg) scale(0.7); }
+            .service-grid { grid-template-columns: repeat(auto-fit,minmax(min(270px,100%),1fr)); }
+            .stat { padding: 18px; min-height: 120px; }
+            .stat-n { font-size: 29px; }
+            .finder { width: 222px; }
+            #siteKind { width: 181px; }
 
-        /* Card */
-        .card { background: var(--panel); border: 1px solid var(--panel-border); border-radius: var(--radius-lg); overflow: hidden; box-shadow: var(--shadow-lg); }
-        .card-head { display: flex; align-items: center; justify-content: space-between; padding: 1.1rem 1.5rem; border-bottom: 1px solid var(--panel-border); gap: 1rem; }
-        .card-title { font-family: var(--font-serif); font-style: italic; font-weight: 500; font-size: 1.45rem; margin: 0; letter-spacing: -0.01em; }
-        .card-actions { display: flex; align-items: center; gap: 0.45rem; }
-
-        /* Pills */
-        .pill { display: inline-flex; align-items: center; gap: 0.4em; padding: 0.38rem 0.8rem; border-radius: var(--radius-pill); font-family: var(--font-mono); font-size: 0.8rem; font-weight: 400; border: 1px solid var(--panel-border); background: transparent; color: var(--text-dim); text-decoration: none; cursor: pointer; transition: color 120ms, border-color 120ms, background 120ms; white-space: nowrap; }
-        .pill:hover { color: var(--text); border-color: var(--text-faint); }
-        .pill.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 500; }
-        .pill.primary:hover { filter: brightness(1.08); color: var(--accent-fg); border-color: var(--accent); }
-        .pill:disabled { opacity: 0.5; cursor: not-allowed; }
-        .pill-icon { width: 13px; height: 13px; flex: none; opacity: 0.85; }
-        .pill:hover .pill-icon { opacity: 1; }
-
-        /* Filter row */
-        .filter-row { display: flex; align-items: center; gap: 0.5rem; padding: 0.6rem 1.5rem; border-bottom: 1px solid var(--panel-border); }
-        .filter-input { flex: 1; min-width: 0; background: transparent; border: 0; color: var(--text); font-family: var(--font-mono); font-size: 0.88rem; padding: 0.15rem 0; outline: 0; }
-        .filter-input::placeholder { color: var(--text-faint); }
-        .filter-kbd { font-family: var(--font-mono); font-size: 0.68rem; color: var(--text-faint); border: 1px solid var(--panel-border); border-radius: 4px; padding: 0.1rem 0.35rem; }
-        .filter-clear { background: transparent; border: 0; color: var(--text-dim); cursor: pointer; font-size: 1.05rem; line-height: 1; padding: 0 0.35rem; border-radius: 5px; }
-        .filter-clear:hover { color: var(--text); background: var(--panel-hover); }
-        /* Chip showing an active type-only filter (set by clicking a row pill).
-           Separate state from the free-text filter so users can't hand-edit the
-           "type:xxx" tokens and get into a weird parse state. */
-        .filter-chip { display: inline-flex; align-items: center; gap: 0.1rem; padding: 0.18rem 0.22rem 0.18rem 0.65rem; background: var(--pill-wp-bg); color: var(--pill-wp-fg); border-radius: var(--radius-pill); font-family: var(--font-mono); font-size: 0.76rem; font-weight: 500; letter-spacing: 0.02em; white-space: nowrap; }
-        .filter-chip-x { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; background: transparent; border: 0; color: inherit; cursor: pointer; border-radius: 50%; font-size: 0.95rem; line-height: 1; padding: 0; }
-        .filter-chip-x:hover { background: rgba(58, 151, 169, 0.28); background: color-mix(in oklch, var(--accent) 28%, transparent); }
-
-        /* Add row */
-        /* New-site alert: appears after creating a WP site so the one-time
-           login is one click away, without hunting for the new row. */
-        .new-site-alert { display: flex; align-items: center; gap: 0.75rem; padding: 0.75rem 1.25rem; border-bottom: 1px solid var(--panel-border); background: var(--bg-sunk); background: color-mix(in oklab, var(--accent) 12%, var(--panel)); color: var(--text); font-size: 0.92rem; }
-        .new-site-alert-icon { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: var(--accent-fg); flex: none; }
-        .new-site-alert-text { flex: 1; min-width: 0; }
-        .new-site-alert-text strong { font-family: var(--font-mono); font-weight: 500; }
-        .new-site-alert-close { background: transparent; border: 0; color: var(--text-dim); cursor: pointer; font-size: 1.15rem; line-height: 1; padding: 0.25rem 0.55rem; border-radius: 5px; flex: none; }
-        .new-site-alert-close:hover { color: var(--text); background: var(--panel-hover); }
-
-        .add-row { position: relative; padding: 0.9rem 1.5rem; border-bottom: 1px solid var(--panel-border); background: var(--bg-sunk); }
-        .add-row.is-creating { overflow: hidden; }
-        /* Indeterminate progress stripe across the top while plak add is
-           running — site creation takes 5-10s so we need a clear "working"
-           cue beyond just the button text swap. Solid accent block slides
-           across; a gradient-fade version blended with the row background
-           and looked the wrong green. */
-        .add-row.is-creating::before {
-            content: '';
-            position: absolute; top: 0; height: 3px; width: 30%;
-            /* A thin 2px stripe of var(--accent) perceptually muted to olive
-               against the cream bg-sunk; a brighter, more saturated teal at
-               3px reads unambiguously as teal (same hue as the brand, just
-               higher chroma so it survives the narrow band). */
-            background: #3fb6cf;
-            background: oklch(72% 0.15 190);
-            animation: add-row-slide 1.3s linear infinite;
-        }
-        @keyframes add-row-slide {
-            from { left: -30%; }
-            to   { left: 100%; }
-        }
-        /* Inline spinner for the create button (reuses the .site-action-btn
-           .btn-spinner pattern but scoped so pill button layout isn't altered). */
-        .pill .btn-spinner { display: inline-block; width: 11px; height: 11px; border: 1.5px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 0.6s linear infinite; flex: none; }
-        .add-row form { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
-        .add-row input[type="text"] { background: var(--input-bg); border: 1px solid var(--panel-border); color: var(--text); font-family: var(--font-mono); font-size: 0.9rem; padding: 0.5rem 0.8rem; border-radius: var(--radius-md); min-width: 200px; flex: 1; }
-        .add-row input[type="text"]:focus { outline: 0; border-color: var(--accent); }
-        .add-row .plain-toggle { display: inline-flex; align-items: center; gap: 0.4rem; color: var(--text-dim); font-size: 0.85rem; cursor: pointer; }
-        .add-row .plain-toggle input { accent-color: var(--accent); }
-
-        /* Site list — one grid on the <ul>, rows inherit its columns via
-           subgrid so type/modified/size/actions align vertically across rows
-           instead of each row sizing independently. */
-        .site-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: 1fr auto auto auto auto; column-gap: 0.9rem; }
-        .site-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; padding: 0.8rem 1.5rem; border-bottom: 1px solid var(--panel-border); transition: background 100ms; cursor: pointer; }
-        .site-row:last-child { border-bottom: 0; }
-        .site-row:hover { background: var(--panel-hover); }
-        .site-domain { font-family: var(--font-mono); font-size: 0.88rem; color: var(--text-dim); text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .site-domain .host-accent { color: var(--accent); }
-        .site-domain:hover { color: var(--accent); }
-        .site-domain mark { background: rgba(58, 151, 169, 0.28); background: color-mix(in oklch, var(--accent) 28%, transparent); color: inherit; padding: 0 1px; border-radius: 3px; }
-        .site-type { display: inline-flex; justify-content: center; min-width: 64px; padding: 0.2rem 0.55rem; border-radius: var(--radius-pill); font-family: var(--font-mono); font-size: 0.68rem; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; cursor: pointer; user-select: none; transition: filter 120ms; }
-        .site-type:hover { filter: brightness(1.15); }
-        .site-type.wp { background: var(--pill-wp-bg); color: var(--pill-wp-fg); }
-        .site-type.static { background: var(--pill-static-bg); color: var(--pill-static-fg); }
-        .site-modified { font-family: var(--font-mono); font-size: 0.8rem; color: var(--text-faint); min-width: 44px; text-align: right; }
-        .site-size { font-family: var(--font-mono); font-size: 0.82rem; color: var(--text-dim); min-width: 64px; text-align: right; }
-        .site-actions { display: flex; gap: 0.15rem; opacity: 0; transition: opacity 100ms; }
-        .site-row:hover .site-actions, .site-row:focus-within .site-actions { opacity: 1; }
-        /* Fixed button size + both children stacked in one grid cell. Since
-           grid-area "stack" collocates them at the same position and size is
-           locked by width/height, toggling opacity on .loading can't shift
-           any neighbour. */
-        .site-action-btn { display: inline-grid; grid-template-areas: "stack"; place-items: center; box-sizing: border-box; width: 3.5em; height: 1.75em; padding: 0; background: transparent; border: 0; color: var(--text-dim); cursor: pointer; border-radius: 7px; font-family: var(--font-mono); font-size: 0.78rem; line-height: 1; }
-        .site-action-btn > * { grid-area: stack; }
-        .site-action-btn:hover { background: var(--panel-border); color: var(--text); }
-        .site-action-btn.danger:hover { color: var(--danger); }
-        .site-action-btn:disabled { cursor: wait; }
-        .site-action-btn .btn-spinner { width: 10px; height: 10px; border: 1.5px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 0.6s linear infinite; opacity: 0; pointer-events: none; }
-        .site-action-btn.loading .btn-label { opacity: 0; }
-        .site-action-btn.loading .btn-spinner { opacity: 1; }
-
-        /* Empty + loading states — scoped to direct children of .site-list so
-           the global .loading class doesn't leak into unrelated elements
-           (notably .site-action-btn.loading, which uses its own state class). */
-        .site-list > .empty, .site-list > .loading { grid-column: 1 / -1; padding: 3rem 1.5rem; text-align: center; color: var(--text-dim); }
-        .empty-hint { margin-top: 0.35rem; font-family: var(--font-mono); font-size: 0.82rem; color: var(--text-faint); }
-        .empty-hint code { background: var(--panel-hover); padding: 0.1rem 0.4rem; border-radius: 5px; }
-
-        /* Footer */
-        .card-foot { display: flex; align-items: center; justify-content: space-between; padding: 0.75rem 1.5rem; border-top: 1px solid var(--panel-border); color: var(--text-dim); font-family: var(--font-mono); font-size: 0.78rem; gap: 1rem; flex-wrap: wrap; }
-        .services { display: flex; gap: 1.1rem; flex-wrap: wrap; }
-        .dot { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--text-dim); text-decoration: none; background: transparent; border: 0; padding: 0; font-family: inherit; font-size: inherit; cursor: default; }
-        .dot.link, .dot[role="button"] { cursor: pointer; }
-        .dot.link:hover, .dot[role="button"]:hover { color: var(--text); }
-        .dot::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 6px rgba(58, 151, 169, 0.6); box-shadow: 0 0 6px color-mix(in oklch, var(--accent) 60%, transparent); }
-        .totals { display: inline-flex; align-items: center; gap: 0.5rem; }
-        .refresh-btn { background: transparent; border: 0; color: var(--text-dim); cursor: pointer; padding: 0.15rem 0.35rem; font-size: 0.95rem; border-radius: 5px; }
-        .refresh-btn:hover { color: var(--text); background: var(--panel-hover); }
-        .refresh-btn.spinning { animation: spin 1s linear infinite; pointer-events: none; }
-        @keyframes spin { to { transform: rotate(360deg); } }
-
-        /* Modal */
-        .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.55); display: grid; place-items: center; z-index: 80; padding: 1rem; }
-        html[data-theme="light"] .modal-backdrop { background: rgba(20,20,18,0.35); }
-        .modal { background: var(--panel); border: 1px solid var(--panel-border); border-radius: var(--radius-lg); padding: 1.5rem; min-width: min(420px, 90vw); max-width: 540px; }
-        .modal h3 { font-family: var(--font-serif); font-style: italic; font-weight: 500; font-size: 1.25rem; margin: 0 0 0.3rem; }
-        .modal .modal-sub { color: var(--text-dim); font-size: 0.85rem; margin: 0 0 1rem; }
-        .modal pre { background: var(--input-bg); border: 1px solid var(--panel-border); border-radius: var(--radius-md); padding: 0.85rem 1rem; margin: 0; font-family: var(--font-mono); font-size: 0.82rem; color: var(--text); overflow-x: auto; }
-        .db-creds { background: var(--input-bg); border: 1px solid var(--panel-border); border-radius: var(--radius-md); padding: 0.9rem 1rem; display: flex; flex-direction: column; gap: 0.7rem; }
-        .db-cred-row { display: grid; grid-template-columns: 85px 1fr; align-items: baseline; gap: 0.75rem; font-family: var(--font-mono); font-size: 0.82rem; }
-        .db-cred-label { color: var(--text-dim); font-weight: 500; }
-        .db-cred-value { color: var(--text); word-break: break-all; background: transparent; padding: 0; }
-        .modal .modal-foot { margin-top: 1rem; display: flex; justify-content: space-between; align-items: center; color: var(--text-faint); font-family: var(--font-mono); font-size: 0.75rem; }
-
-        /* Snackbar */
-        /* Centered via auto margins + fit-content width, NOT transform — Alpine
-           writes transform inline during x-transition, which would wipe out a
-           translateX(-50%) centering and slide the snackbar in from the edge. */
-        .snackbar { position: fixed; bottom: 1.5rem; left: 0; right: 0; margin-inline: auto; width: max-content; max-width: 90vw; background: var(--text); color: var(--bg); padding: 0.7rem 1.15rem; border-radius: 10px; font-size: 0.88rem; z-index: 200; box-shadow: 0 10px 30px rgba(0,0,0,0.25); }
-        .snackbar.error { background: var(--danger); color: white; }
-
-        /* Responsive */
-        @media (max-width: 620px) {
-            body { padding: 1.25rem 0.75rem 3rem; }
-            .card-head { padding: 0.9rem 1rem; flex-wrap: wrap; }
-            .card-actions { width: 100%; justify-content: flex-end; }
-            .site-list { grid-template-columns: 1fr auto auto; column-gap: 0.6rem; }
-            .site-row { padding: 0.7rem 1rem; }
-            .site-size, .site-modified { display: none; }
-            .site-actions { opacity: 1; }
-            .add-row { padding: 0.8rem 1rem; }
-            .card-foot { padding: 0.75rem 1rem; }
+            .main { padding-bottom: 40px; }
         }
 
-        [x-cloak] { display: none !important; }
-        /* Avoid an English flash when a non-English locale is restored before
-           the first pass. i18n.js removes the attribute after translating. */
-        html[data-i18n-pending] body { visibility: hidden; }
-        .site-detail { margin-top: 1rem; padding: 1.1rem 1.25rem; }
-        .detail-head { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
-        .detail-title { margin: 0; font-family: var(--font-serif); font-size: 1.3rem; }
-        .detail-grid { display: grid; grid-template-columns: auto 1fr; gap: 0.4rem 1rem; margin: 0 0 1rem; }
-        .detail-grid dt { color: var(--text-dim); font-size: 0.85rem; }
-        .detail-grid dd { margin: 0; word-break: break-word; }
-        .detail-grid dd code { font-family: var(--font-mono); font-size: 0.82rem; }
-        .detail-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-        .detail-actions .site-action-btn { text-decoration: none; }
-        .components { margin-top: 1.25rem; border-top: 1px solid var(--panel-border); padding-top: 1rem; }
-        .components-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.6rem; }
-        .components-tabs { display: flex; gap: 0.35rem; }
-        .comp-tab { background: var(--pill-bg); color: var(--text-dim); border: 0; border-radius: var(--radius-pill); padding: 0.3rem 0.8rem; cursor: pointer; font: inherit; }
-        .comp-tab.active { background: var(--accent); color: var(--accent-fg); }
-        .comp-hint { color: var(--text-dim); font-size: 0.8rem; margin: 0 0 0.5rem; }
-        .comp-error { color: var(--danger); font-size: 0.85rem; margin: 0 0 0.5rem; }
-        .comp-loading { color: var(--text-dim); font-size: 0.85rem; }
+        @media (min-width: 761px) and (max-width: 1110px) {
+            .site-table :is(td,th) { padding-inline: 10px; }
+            .site-table th:nth-child(2) { width: 136px; }
+            .site-table th:nth-child(3) { width: 100px; }
+            .site-table th:nth-child(4) { width: 78px; }
+            .site-table th:last-child { width: 197px; }
+            .file-path { font-size: 10px; }
+            .mcp { font-size: 10px; }
+            .token { font-size: 10px; }
+            .site-table .inline { gap: 4px; }
+            .row-ctl .btn { padding-inline: 8px; }
+            .row-link .icon { display: none; }
+
+            .detail-layout { gap: 16px; grid-template-columns: 146px minmax(0,1fr); }
+            .summary>div { padding-inline: 12px; }
+            .summary b { font-size: 14px; }
+        }
+
+        @media (max-width: 960px) {
+
+            .app { display: block; }
+            .sidebar { position: fixed; inset: var(--context) auto 0 0; width: min(272px,84vw); box-shadow: 12px 10px 32px #111d3723; visibility: hidden; transform: translateX(-105%); transition: transform .14s ease; }
+            .sidebar.open { visibility: visible; transform: translateX(0); }
+            .sidebar-backdrop:not([hidden]) { display: block; position: fixed; inset: var(--context) 0 0; z-index: 30; background: #111d3759; }
+            .mobile-menu { display: grid; }
+            .topbar { padding-inline: 16px; }
+            .top-actions { gap: 6px; }
+            .side-link { min-height: 42px; font-size: 13px; }
+            .sidebar-brand { height: 62px; }
+            .side-label { padding-block: 12px 4px; }
+            .sidebar-foot { padding-block: 6px; }
+            .workspace-card { margin-bottom: 4px; }
+        }
+
+        @media (max-width: 760px) {
+            :root {
+                --pad-x: 19px;
+                --pad-y: 27px;
+                --top: 60px;
+            }
+
+            .local-context { padding-inline: 12px; gap: 8px; font-size: 10px; }
+            .ctx-link { font-size: 11px; }
+            .ctx-services, .ctx-sep { display: none; }
+            .topbar { gap: 6px; padding-inline: 12px; }
+            .crumbs { gap: 7px; font-size: 12px; }
+            .top-actions { gap: 3px; }
+            .top-search { width: 34px; height: 34px; justify-content: center; padding: 0; }
+            .top-avatar { display: none; }
+            .top-icon.lang-btn { width: 32px; }
+            .lang-code { display: none; }
+            .crumbs:has(a:nth-of-type(2)) a:first-of-type, .crumbs:has(a:nth-of-type(2)) a:first-of-type+.crumb-sep { display: none; }
+            .page-head { margin-bottom: 23px; flex-wrap: wrap; gap: 16px; }
+            h1 { font-size: 27px; }
+            .page-head p { font-size: 13px; margin-top: 6px; }
+            .head-actions { justify-content: flex-start; max-width: 100%; gap: 8px; }
+            .head-actions .btn, .btn { min-height: 42px; font-size: 12.5px; padding-inline: 12px; gap: 7px; }
+
+            .stats { gap: 8px; margin-bottom: 24px; }
+            .stat { padding: 14px; min-height: 0; align-content: start; }
+            .stat-cap { font-size: 11px; }
+            .stat-n { font-size: 23px; margin-top: 8px; }
+            .stat-top { font-size: 12px; }
+            .stat-top .icon { width: 16px; height: 16px; }
+            .filters { width: 100%; gap: 9px; }
+            .finder { width: auto; flex: 1; min-width: 165px; }
+            .toolbar { gap: 10px; margin-bottom: 12px; }
+            .toolbar-end { width: 100%; justify-content: space-between; gap: 8px; }
+            input[type=search], input[type=text], select { font-size: 16px; height: 42px; }
+            input[type=search]::placeholder { font-size: 13px; }
+            .sort select, .toolbar .btn.small { height: 38px; }
+            .sort select { font-size: 13px; }
+            #siteKind { width: auto; max-width: 100%; font-size: 13px; }
+            .clear { min-height: 40px; }
+            .site-table { display: block; width: 100%; }
+            .site-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+            .site-table tbody { display: block; }
+            .site-table tbody tr { display: grid; gap: 9px 12px; align-items: center; padding: 14px; border-bottom: 1px solid var(--border); }
+            .site-table tbody tr:last-child { border: 0; }
+            .site-table tbody td { display: block; border: 0; padding: 0; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+            .site-table tbody tr { grid-template-columns: auto minmax(0,1fr) auto; grid-template-areas: 'site site app' 'date size trctl'; }
+            .site-cell { grid-area: site; }
+            .app-cell { grid-area: app; justify-self: end; align-self: start; }
+            .app-cell .inline { flex-direction: column; align-items: flex-end; gap: 7px; }
+            .date-cell { grid-area: date; }
+            .size-cell { grid-area: size; }
+            .row-ctl { grid-area: trctl; }
+            .row-ctl .icon-btn { width: 36px; height: 38px; }
+            .row-ctl .btn { min-height: 38px; }
+            .file-path { font-size: 10px; gap: 1px; }
+            .table-footer { margin-top: 11px; }
+
+            .detail-layout { display: block; }
+            .subnav { display: none; }
+            .sections-select { display: flex; gap: 12px; align-items: center; justify-content: space-between; color: var(--sub); font-weight: 550; margin-bottom: 21px; border-block: 1px solid var(--line); padding-block: 10px; }
+            .sections-select select { color: var(--text); width: 55%; max-width: 242px; font-size: 13px; }
+            .summary { grid-auto-flow: row; grid-template-columns: repeat(2,minmax(0,1fr)); margin-bottom: 15px; }
+            .summary>div { padding: 12px; }
+            .summary>div:nth-child(odd) { border-left: 0; }
+            .summary>div:nth-child(n+3) { border-top: 1px solid var(--border); }
+            .summary>div:last-child:nth-child(odd) { grid-column: 1/-1; }
+            .info-layout, .box-list { gap: 13px; }
+            .db-access { grid-row: 1; }
+            .db-access .btn { min-width: 72px; min-height: 40px; }
+            .box { padding: 16px; }
+            .quick button { min-height: 44px; }
+            .access>div { display: block; }
+            .access dd { margin-top: 3px; }
+            .access code { font-size: 12px; }
+            .section-head { margin-bottom: 11px; gap: 8px; }
+            .list-line { flex-wrap: wrap; }
+            .numbers>div { padding-inline: 9px; }
+
+            .service-grid { gap: 13px; }
+            .query { padding: 0; }
+        }
+
+        @media (max-width: 540px) {
+            .stat-top .icon, .stat-cap { display: none !important; }
+            .stat { padding: 13px 11px; }
+            .stat-n { font-size: clamp(17px,4.6vw,23px); white-space: nowrap; letter-spacing: -.05em; margin-bottom: 0; }
+            .stat-top { font-size: 11px; }
+            .stat-n:last-child { font-size: 17px; }
+
+            .stats { gap: 6px; margin-bottom: 19px; }
+            .finder, #siteKind { width: 100%; flex-basis: 100%; }
+            .site-table tbody tr { grid-template-columns: minmax(0,1fr) auto; grid-template-areas: 'site site' 'date trctl' 'size trctl'; gap: 3px 8px; }
+            .app-cell { grid-area: 1/2/2/3; pointer-events: none; }
+            .app-cell .inline { flex-direction: row-reverse; align-items: center; pointer-events: auto; }
+            .host { max-width: calc(100% - 94px); }
+            .site-cell:has(+ .app-cell .mcp) .host { max-width: calc(100% - 133px); }
+            .file-path { width: 100%; gap: 5px; margin-top: 4px; }
+            .site-table .date-cell { align-self: end; margin-top: 6px; }
+            .size-cell { align-self: start; line-height: 1.45; }
+            .site-table .row-ctl { align-self: end; }
+            .row-ctl .inline { gap: 3px; }
+            .row-ctl .row-link { min-height: 38px; padding-inline: 4px; }
+            .section-head .link { font-size: 12px; }
+            .page-head .head-actions { width: 100%; justify-content: flex-start; flex-wrap: wrap; }
+            .page-head .head-actions .btn { flex: 1; }
+            .page-head { gap: 14px; }
+            .toolbar .clear:not([hidden]) { min-height: 34px; }
+        }
+
+        @media (max-width: 400px) {
+            .head-actions .btn, .page-head .head-actions .btn { font-size: 12px; padding-inline: 8px; gap: 5px; }
+            .crumbs a:first-of-type, .crumbs a:first-of-type+.crumb-sep { display: none; }
+            .crumbs:has(a:nth-of-type(2)) a:nth-of-type(2) { max-width: 68px; }
+            .stat-n { font-size: 17px; }
+            .stat { padding-inline: 9px; }
+            .site-table tbody tr { padding: 12px; }
+            .size-cell, .date-cell { font-size: 11px; }
+            .row-ctl .row-link .icon { display: none; }
+            .row-ctl .btn { padding-inline: 8px; }
+            .ctx-link { font-size: 10.5px; }
+            .top-actions { gap: 0; }
+        }
+
+        @media (max-width: 350px) {
+            .help, .ctx-services { display: none; }
+            .stat-n { font-size: 14px; }
+            .stat { padding-inline: 6px; }
+            .mcp, .token { font-size: 10px; }
+            .file-path { font-size: 9px; }
+            .row-ctl .icon-btn { width: 28px; }
+            .section-head { flex-wrap: wrap; }
+            .host { font-size: 13px; }
+            .site-cell:has(+ .app-cell .mcp) .host { max-width: calc(100% - 114px); }
+        }
+        .nav-close { display: none; }
+
+        .skip { position: fixed; top: 4px; left: 8px; z-index: 91; background: var(--panel); padding: 8px 14px; transform: translateY(-150%); }
+        .skip:focus { transform: none; }
+        h1:focus, h2:focus { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+        @media (max-width: 960px) {
+            .sidebar.open .sidebar-brand { min-height: 62px; height: auto; padding-right: 50px; flex-wrap: wrap; }
+            .nav-close { display: grid; position: absolute; right: 8px; top: 12px; }
+            .sidebar-brand .product-pill { display: none; }
+            .sidebar.open .theme-line { flex-shrink: 0; }
+            body:has(.sidebar.open) { overflow: hidden; }
+        }
+
+        @media (max-width: 480px) {
+            .crumbs:has(a:nth-of-type(2)) a:nth-of-type(2) { max-width: none; }
+            .crumbs:has(a:nth-of-type(2)) b, .crumbs:has(a:nth-of-type(2)) a:nth-of-type(2)+.crumb-sep { display: none; }
+        }
+
+        .comp-hint { color: var(--sub); font-size: 0.8rem; margin: 0 0 0.5rem; }
+        .comp-error { color: var(--bad); font-size: 0.85rem; margin: 0 0 0.5rem; }
+        .comp-loading { color: var(--sub); font-size: 0.85rem; }
         .comp-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
-        .comp-row { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 0.6rem; padding: 0.5rem 0; border-bottom: 1px solid var(--panel-border); }
+        .comp-row { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 0.6rem; padding: 0.5rem 0; border-bottom: 1px solid var(--border); }
         .comp-main { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; min-width: 0; }
         .comp-title { font-weight: 500; }
-        .comp-slug { color: var(--text-faint); font-family: var(--font-mono); font-size: 0.75rem; }
-        .comp-version { color: var(--text-dim); font-family: var(--font-mono); font-size: 0.78rem; }
+        .comp-slug { color: var(--muted); font-family: var(--mono); font-size: 0.75rem; }
+        .comp-version { color: var(--sub); font-family: var(--mono); font-size: 0.78rem; }
         .comp-actions { display: flex; gap: 0.35rem; flex-wrap: wrap; justify-content: flex-end; }
-        .comp-badge { font-size: 0.7rem; border-radius: var(--radius-pill); padding: 0.1rem 0.5rem; background: var(--pill-bg); color: var(--text-dim); }
-        .comp-badge.active { background: var(--pill-wp-bg); color: var(--pill-wp-fg); }
-        .comp-badge.mu { background: var(--pill-static-bg); color: var(--pill-static-fg); }
-        .comp-badge.update { background: var(--accent); color: var(--accent-fg); }
-        .agent-badge { font-size: 0.7rem; border-radius: var(--radius-pill); padding: 0.15rem 0.55rem; background: var(--pill-wp-bg); color: var(--pill-wp-fg); white-space: nowrap; }
+        .comp-badge { font-size: 0.7rem; border-radius: 4px; padding: 0.1rem 0.5rem; background: var(--soft); color: var(--sub); }
+        .comp-badge.active { background: var(--active); color: var(--blue-link); }
+        .comp-badge.mu { background: var(--soft); color: var(--sub); }
+        .comp-badge.update { background: var(--blue); color: #fff; }
+
+        .components-head, .components-tabs, .log-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+        .components-head { justify-content: space-between; margin-bottom: 15px; }
+        .comp-tab { padding: 7px 10px; border-radius: 6px; background: var(--soft); }
+        .comp-tab.active { background: var(--active); color: var(--blue-link); box-shadow: inset 0 -2px var(--accent); font-weight: 650; }
+        .comp-list { border: 1px solid var(--border); border-radius: 8px; }
+        .comp-list .comp-row { padding: 12px 16px; overflow-wrap: anywhere; }
+        .comp-list .comp-row:last-of-type { border-bottom: none; }
+        .comp-list .empty { border: 0; }
+        .detail-content, .service-grid, .modal { overflow-wrap: anywhere; }
+        .summary, .list-line, .section-head { overflow-wrap: anywhere; }
+        .detail-content .box a:not(.btn), .network-list a { color: var(--blue-link); text-decoration: underline; }
+        .detail-content .section-head, .quick button { flex-wrap: wrap; }
+        .network-list a { display: inline-block; min-height: 28px; }
+        .network-list code { display: block; }
+        .comp-list .comp-title { font-weight: 650; }
+        .console-input, .log-search { flex: 1; }
+        .log-controls .log-search { flex-basis: 130px; }
+        .log-list, .console-out, .mail-list, .palette-results { scroll-padding-block: 5px; }
+        .console-out:focus-visible, .log-list:focus-visible, .mail-open:focus-visible { outline-offset: -2px; }
 
         /* WP-CLI console inside a site's tools panel. */
         .console-form { display: flex; align-items: center; gap: 0.5rem; margin: 0.25rem 0 0.6rem; }
-        .console-input { background: var(--input-bg); border: 1px solid var(--panel-border); border-radius: var(--radius-md); padding: 0.5rem 0.7rem; }
-        .console-input:focus { border-color: var(--accent); }
-        .console-out { background: var(--input-bg); border: 1px solid var(--panel-border); border-radius: var(--radius-md); padding: 0.8rem 0.9rem; margin: 0 0 0.7rem; font-family: var(--font-mono); font-size: 0.8rem; color: var(--text); white-space: pre-wrap; word-break: break-word; max-height: 22rem; overflow: auto; }
+        .console-out { background: var(--soft); border: 1px solid var(--border); border-radius: 6px; padding: 0.8rem 0.9rem; margin: 0 0 0.7rem; font-family: var(--mono); font-size: 0.8rem; color: var(--text); white-space: pre-wrap; word-break: break-word; max-height: 22rem; overflow: auto; }
         .console-history { display: flex; flex-wrap: wrap; gap: 0.35rem; }
-        .console-hist-btn { background: var(--pill-bg); color: var(--text-dim); border: 0; border-radius: var(--radius-pill); padding: 0.2rem 0.6rem; cursor: pointer; font-family: var(--font-mono); font-size: 0.72rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .console-hist-btn:hover { color: var(--text); background: var(--panel-hover); }
+        .console-hist-btn { background: var(--soft); color: var(--sub); border: 0; border-radius: 4px; padding: 0.2rem 0.6rem; cursor: pointer; font-family: var(--mono); font-size: 0.72rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .console-hist-btn:hover { color: var(--text); background: var(--hover); }
 
         /* Logs and traffic inside a site's diagnostics panel. */
         .log-controls { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.6rem; }
-        .log-select { background: var(--input-bg); border: 1px solid var(--panel-border); color: var(--text); font-family: var(--font-mono); font-size: 0.76rem; border-radius: var(--radius-md); padding: 0.3rem 0.5rem; }
-        .log-search { background: var(--input-bg); border: 1px solid var(--panel-border); border-radius: var(--radius-md); padding: 0.35rem 0.6rem; flex: 1; min-width: 120px; }
-        .log-search:focus { border-color: var(--accent); outline: 0; }
         .log-list { list-style: none; margin: 0; padding: 0; max-height: 26rem; overflow: auto; }
-        .log-entry { padding: 0.45rem 0; border-bottom: 1px solid var(--panel-border); font-family: var(--font-mono); font-size: 0.78rem; }
+        .log-entry { padding: 0.45rem 0; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 0.78rem; }
         .log-line { display: flex; align-items: baseline; gap: 0.55rem; flex-wrap: wrap; }
-        .log-level { text-transform: uppercase; font-size: 0.65rem; letter-spacing: 0.06em; padding: 0.05rem 0.4rem; border-radius: var(--radius-pill); background: var(--pill-bg); color: var(--text-dim); flex: none; }
-        .log-entry.lvl-error .log-level { background: var(--danger); color: #fff; }
-        .log-entry.lvl-warn .log-level { background: var(--pill-wp-bg); color: var(--pill-wp-fg); }
-        .log-time { color: var(--text-faint); flex: none; }
+        .log-level { text-transform: uppercase; font-size: 0.65rem; letter-spacing: 0.06em; padding: 0.05rem 0.4rem; border-radius: 4px; background: var(--soft); color: var(--sub); flex: none; }
+        .log-entry.lvl-error .log-level { background: #b52b43; color: #fff; }
+        .log-entry.lvl-warn .log-level { background: var(--active); color: var(--blue-link); }
+        .log-time { color: var(--muted); flex: none; }
         .log-count { color: var(--accent); flex: none; }
         .log-msg { color: var(--text); word-break: break-word; }
         .log-trace { margin: 0.3rem 0 0; }
-        .log-trace summary { color: var(--text-dim); cursor: pointer; font-size: 0.72rem; }
-        .log-trace pre { margin: 0.3rem 0 0; padding: 0.5rem 0.7rem; background: var(--input-bg); border-radius: var(--radius-md); overflow-x: auto; font-size: 0.72rem; color: var(--text-dim); }
+        .log-trace summary { color: var(--sub); cursor: pointer; font-size: 0.72rem; }
+        .log-trace pre { margin: 0.3rem 0 0; padding: 0.5rem 0.7rem; background: var(--soft); border-radius: 6px; overflow-x: auto; font-size: 0.72rem; color: var(--sub); }
         .traffic-cards { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 0.8rem; }
-        .traffic-card { background: var(--input-bg); border: 1px solid var(--panel-border); border-radius: var(--radius-md); padding: 0.55rem 0.8rem; min-width: 88px; display: flex; flex-direction: column; gap: 0.1rem; }
-        .traffic-num { font-family: var(--font-mono); font-size: 1.05rem; color: var(--text); }
-        .traffic-label { font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; }
+        .traffic-card { background: var(--soft); border: 1px solid var(--border); border-radius: 6px; padding: 0.55rem 0.8rem; min-width: 88px; display: flex; flex-direction: column; gap: 0.1rem; }
+        .traffic-num { font-family: var(--mono); font-size: 1.05rem; color: var(--text); }
+        .traffic-label { font-size: 0.7rem; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; }
         .traffic-classes { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.5rem; }
         .traffic-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 1.2rem; }
-        @media (max-width: 620px) { .traffic-cols { grid-template-columns: 1fr; } }
-        .traffic-h { font-size: 0.8rem; font-family: var(--font-sans); font-weight: 600; color: var(--text-dim); margin: 0 0 0.35rem; text-transform: uppercase; letter-spacing: 0.04em; }
+
+        @media (max-width:  620px) {
+            .traffic-cols { grid-template-columns: 1fr; }
+        }
+        .traffic-h { font-size: 0.8rem; font-family: var(--font); font-weight: 600; color: var(--sub); margin: 0 0 0.35rem; text-transform: uppercase; letter-spacing: 0.04em; }
         .traffic-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.25rem; }
         .traffic-list li { display: flex; justify-content: space-between; gap: 0.6rem; font-size: 0.78rem; }
-        .traffic-list code { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .traffic-list span { color: var(--text-faint); font-family: var(--font-mono); flex: none; }
+        .traffic-list code { color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .traffic-list span { color: var(--muted); font-family: var(--mono); flex: none; }
 
         /* Mail inbox. */
-        .mail-modal { min-width: min(720px, 94vw); max-width: 860px; max-height: 86vh; display: flex; flex-direction: column; }
         .mail-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.6rem; }
         .mail-head h3 { margin: 0; }
-        .mail-scope { color: var(--text-dim); font-family: var(--font-mono); font-size: 0.8rem; font-style: normal; }
         .mail-head-actions { display: flex; align-items: center; gap: 0.4rem; }
         .mail-controls { margin-bottom: 0.5rem; }
         .mail-list { list-style: none; margin: 0; padding: 0; overflow: auto; max-height: 60vh; }
-        .mail-row { display: grid; grid-template-columns: 1fr auto; gap: 0.6rem; align-items: center; padding: 0.55rem 0; border-bottom: 1px solid var(--panel-border); }
+        .mail-row { display: grid; grid-template-columns: 1fr auto; gap: 0.6rem; align-items: center; padding: 0.55rem 0; border-bottom: 1px solid var(--border); }
         .mail-row.unread .mail-subject { font-weight: 600; color: var(--text); }
         .mail-open { display: flex; flex-direction: column; gap: 0.1rem; text-align: left; background: transparent; border: 0; color: inherit; cursor: pointer; padding: 0; min-width: 0; font: inherit; }
-        .mail-from { font-family: var(--font-mono); font-size: 0.76rem; color: var(--text-dim); }
-        .mail-subject { font-size: 0.9rem; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .mail-snippet { font-size: 0.78rem; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .mail-from { font-family: var(--mono); font-size: 0.76rem; color: var(--sub); }
+        .mail-subject { font-size: 0.9rem; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .mail-snippet { font-size: 0.78rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .mail-row-meta { display: flex; align-items: center; gap: 0.4rem; flex: none; }
-        .mail-date { font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-faint); white-space: nowrap; }
+        .mail-date { font-family: var(--mono); font-size: 0.72rem; color: var(--muted); white-space: nowrap; }
         .mail-detail-head { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.4rem; }
         .mail-detail-subject { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .mail-detail-meta { font-family: var(--font-mono); font-size: 0.76rem; color: var(--text-dim); margin: 0 0 0.5rem; word-break: break-word; }
+        .mail-detail-meta { font-family: var(--mono); font-size: 0.76rem; color: var(--sub); margin: 0 0 0.5rem; word-break: break-word; }
         .mail-links { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.5rem; max-height: 5.5rem; overflow: auto; }
         .mail-imgtoggle { margin-bottom: 0.5rem; }
-        .mail-frame { width: 100%; height: 55vh; border: 1px solid var(--panel-border); border-radius: var(--radius-md); background: #fff; }
+        .mail-frame { width: 100%; height: 55vh; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
 
         /* Backups, jobs and the import form. */
-        .job-status { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.6rem; font-family: var(--font-mono); font-size: 0.8rem; color: var(--text-dim); }
+        .job-status { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.6rem; font-family: var(--mono); font-size: 0.8rem; color: var(--sub); }
         .job-status .btn-spinner { width: 11px; height: 11px; border: 1.5px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 0.6s linear infinite; display: inline-block; opacity: 1; flex: none; }
         .import-form { display: flex; flex-direction: column; gap: 0.7rem; }
-        .import-file { color: var(--text-dim); font-family: var(--font-mono); font-size: 0.8rem; }
+        .import-file { color: var(--sub); font-family: var(--mono); font-size: 0.8rem; }
         .import-form .modal-foot { margin-top: 0.2rem; }
-
-        /* ============================================
-           Plak panel theme + local context bar
-           ============================================ */
-        :root {
-            --font-sans: 'DM Sans', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-            --font-serif: 'DM Sans', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-            --font-mono: 'IBM Plex Mono', ui-monospace, Menlo, monospace;
-            --plak-blue: #3156f5;
-            --plak-blue-hover: #2345db;
-            --plak-lime: #93ef60;
-            --plak-acid: #b7fa45;
-            --plak-soft-lime: #baf180;
-            --plak-success: #198453;
-            --plak-warning: #b26a00;
-        }
-        html[data-theme="light"] {
-            --bg: #ffffff;
-            --bg-sunk: #f6f8fb;
-            --panel: #ffffff;
-            --panel-hover: #f2f5fa;
-            --panel-border: #e4e7ed;
-            --text: #17213a;
-            --text-dim: #5e6a80;
-            --text-faint: #8a96a8;
-            --accent: #3156f5;
-            --accent-fg: #ffffff;
-            --pill-bg: #f6f8fb;
-            --pill-wp-bg: color-mix(in srgb, #3156f5 10%, #ffffff);
-            --pill-wp-fg: #2345db;
-            --pill-static-bg: #f6f8fb;
-            --pill-static-fg: #5e6a80;
-            --input-bg: #ffffff;
-            --danger: #b52b43;
-            --radius-lg: 8px;
-            --radius-md: 6px;
-            --radius-pill: 6px;
-            --shadow-lg: 0 12px 28px rgba(13, 31, 63, .08);
-            --card-shadow: 0 12px 28px rgba(13, 31, 63, .08);
-            color-scheme: light;
-        }
-        html[data-theme="dark"] {
-            --bg: #000000;
-            --bg-sunk: #111114;
-            --panel: #0b0b0d;
-            --panel-hover: #18181b;
-            --panel-border: #232327;
-            --text: #fafafa;
-            --text-dim: #a3a3a3;
-            --text-faint: #6b6b70;
-            --accent: #4f6ef7;
-            --accent-fg: #ffffff;
-            --pill-bg: #111114;
-            --pill-wp-bg: color-mix(in srgb, #8aa2ff 14%, #0b0b0d);
-            --pill-wp-fg: #8aa2ff;
-            --pill-static-bg: #111114;
-            --pill-static-fg: #a3a3a3;
-            --input-bg: #0e0e10;
-            --danger: #ff8fa2;
-            --radius-lg: 8px;
-            --radius-md: 6px;
-            --radius-pill: 6px;
-            --shadow-lg: 0 18px 46px rgba(0, 0, 0, .72);
-            --card-shadow: 0 18px 46px rgba(0, 0, 0, .72);
-            color-scheme: dark;
-        }
-        body {
-            padding: 0;
-            background: var(--bg);
-            background-image: none;
-            color: var(--text);
-            font-size: 13px;
-            line-height: 1.5;
-        }
-
-        /* Local environment bar: the only structural difference from the panel. */
-        .local-context {
-            position: sticky;
-            top: 0;
-            z-index: 60;
-            display: flex;
-            align-items: center;
-            gap: 9px;
-            height: 30px;
-            padding: 0 14px;
-            border-bottom: 1px solid color-mix(in srgb, var(--plak-soft-lime) 48%, var(--panel-border));
-            background: color-mix(in srgb, var(--plak-soft-lime) 16%, var(--panel));
-            color: var(--text-dim);
-            font: 500 11px var(--font-mono);
-            white-space: nowrap;
-            overflow: hidden;
-        }
-        html[data-theme="dark"] .local-context {
-            background: #0f1a0c;
-            border-bottom-color: #22331a;
-            color: #e8ecf5;
-        }
-        .local-context .ctx-local {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            color: var(--text);
-            font-weight: 600;
-            letter-spacing: .08em;
-        }
-        html[data-theme="dark"] .local-context .ctx-local { color: #e8ecf5; }
-        .local-context .ctx-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--plak-acid); flex: none; }
-        .local-context .ctx-host { color: var(--text); font-weight: 600; }
-        html[data-theme="dark"] .local-context .ctx-host { color: #e8ecf5; }
-        .local-context .ctx-sep { color: var(--text-faint); }
-        .local-context .ctx-services { display: flex; align-items: center; gap: 12px; color: var(--text-dim); }
-        .local-context .ctx-svc {
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            color: inherit;
-            text-decoration: none;
-            border-radius: 3px;
-        }
-        .local-context .ctx-svc:hover { color: var(--accent); }
-        .local-context .ctx-svc::before {
-            content: "";
-            width: 5px;
-            height: 5px;
-            border-radius: 50%;
-            background: var(--plak-success);
-            flex: none;
-        }
-        .local-context .ctx-svc.is-link::before { background: var(--text-faint); }
-        .local-context .ctx-link {
-            margin-left: auto;
-            color: var(--accent);
-            font-weight: 600;
-            text-decoration: none;
-        }
-        .local-context .ctx-link:hover { text-decoration: underline; }
-
-        .app { display: grid; grid-template-columns: 238px minmax(0, 1fr); min-height: 100vh; }
-        .sidebar {
-            position: sticky;
-            top: 30px;
-            z-index: 40;
-            display: flex;
-            flex-direction: column;
-            height: calc(100vh - 30px);
-            overflow: hidden;
-            background: var(--bg-sunk);
-            border-right: 1px solid var(--panel-border);
-        }
-        .sidebar-brand {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            height: 79px;
-            padding: 0 23px;
-            border-bottom: 1px solid var(--panel-border);
-            color: var(--text);
-            text-decoration: none;
-            flex: none;
-        }
-        .brand-cloud { width: 48px; height: 25px; flex: none; color: var(--plak-blue); }
-        html[data-theme="dark"] .brand-cloud { color: #ffffff; }
-        .brand-name { font-size: 24px; font-weight: 750; letter-spacing: -.08em; white-space: nowrap; }
-        .brand-name b { color: var(--plak-blue); }
-        html[data-theme="dark"] .brand-name b { color: var(--accent); }
-        .product-pill {
-            margin-left: auto;
-            padding: 3px 6px;
-            border: 1px solid var(--panel-border);
-            border-radius: 4px;
-            color: var(--text-faint);
-            font: 500 10px var(--font-mono);
-            letter-spacing: .05em;
-            white-space: nowrap;
-        }
-        .theme-line {
-            height: 3px;
-            flex: none;
-            background: linear-gradient(90deg, #2f55f2 0%, #2f55f2 86%, #9ce968 86%, #9ce968 100%);
-        }
-        html[data-theme="dark"] .theme-line {
-            background: linear-gradient(90deg, #4f6ef7 0%, #4f6ef7 86%, #c8ff6a 86%, #c8ff6a 100%);
-        }
-        .sidebar-nav { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 16px; }
-        .side-label {
-            padding: 28px 22px 10px;
-            color: var(--text-faint);
-            font: 600 10px var(--font-mono);
-            letter-spacing: .09em;
-            text-transform: uppercase;
-        }
-        .side-nav { display: grid; gap: 3px; padding: 0 11px; }
-        .side-link {
-            display: flex;
-            align-items: center;
-            gap: 11px;
-            width: 100%;
-            padding: 12px 13px;
-            border: 0;
-            border-radius: 6px;
-            background: none;
-            color: var(--text-dim);
-            font: 600 13px var(--font-sans);
-            text-align: left;
-            text-decoration: none;
-            cursor: pointer;
-        }
-        .side-link svg { width: 17px; height: 17px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-        .side-link:hover { background: var(--panel-hover); color: var(--text); }
-        .side-link.active { background: color-mix(in srgb, var(--accent) 10%, var(--panel)); color: var(--accent); }
-        .side-count { margin-left: auto; color: var(--text-faint); font: 500 10px var(--font-mono); }
-        .sidebar-foot { margin-top: auto; padding: 12px 11px 18px; border-top: 1px solid var(--panel-border); flex: none; }
-        .workspace-card {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            margin: 18px 2px 10px;
-            padding: 13px;
-            border: 1px solid var(--panel-border);
-            border-radius: 7px;
-            background: var(--panel);
-            color: var(--text);
-            text-decoration: none;
-        }
-        .workspace-card:hover { background: var(--panel-hover); }
-        .workspace-avatar {
-            display: grid;
-            place-items: center;
-            width: 30px;
-            height: 30px;
-            flex: none;
-            border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--panel-border));
-            border-radius: 50%;
-            background: color-mix(in srgb, var(--accent) 12%, var(--panel));
-            color: var(--accent);
-            font: 750 11px var(--font-sans);
-        }
-        .workspace-meta b { display: block; font-size: 12px; font-weight: 650; }
-        .workspace-meta span { display: block; margin-top: 5px; color: var(--text-dim); font: 500 11px var(--font-mono); }
-        .workspace-chev { margin-left: auto; color: var(--text-faint); font-size: 18px; line-height: 1; }
-        .side-cloud {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            padding: 8px 9px;
-            border-radius: 6px;
-            color: var(--text-dim);
-            font-size: 11px;
-            font-weight: 600;
-            text-decoration: none;
-        }
-        .side-cloud:hover { background: var(--panel-hover); color: var(--accent); }
-        .side-cloud span:last-child { margin-left: auto; color: var(--text-faint); }
-        .sidebar-backdrop { display: none; }
-
-        .workspace { min-width: 0; display: flex; flex-direction: column; }
-        .topbar {
-            position: sticky;
-            top: 30px;
-            z-index: 30;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-            height: 68px;
-            padding: 0 40px;
-            border-bottom: 1px solid var(--panel-border);
-            background: var(--panel);
-        }
-        .crumbs {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            min-width: 0;
-            overflow: hidden;
-            color: var(--text-dim);
-            font-size: 13px;
-            white-space: nowrap;
-        }
-        .crumbs b { overflow: hidden; color: var(--text); font-weight: 650; text-overflow: ellipsis; }
-        .crumb-sep { color: var(--text-faint); }
-        .top-actions { display: flex; align-items: center; gap: 10px; flex: none; }
-        .top-search {
-            display: flex;
-            align-items: center;
-            gap: 9px;
-            min-width: 220px;
-            padding: 8px 10px;
-            border: 1px solid var(--panel-border);
-            border-radius: 7px;
-            background: var(--bg-sunk);
-            color: var(--text-faint);
-            font: 500 12px var(--font-sans);
-            cursor: pointer;
-            text-align: left;
-        }
-        .top-search svg { width: 15px; height: 15px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.8; }
-        .top-search kbd {
-            margin-left: auto;
-            padding: 2px 5px;
-            border: 1px solid var(--panel-border);
-            border-radius: 4px;
-            color: var(--text-faint);
-            font: 500 10px var(--font-mono);
-        }
-        .top-search:hover { border-color: var(--accent); color: var(--text-dim); }
-        .top-icon {
-            display: grid;
-            place-items: center;
-            width: 34px;
-            height: 34px;
-            border: 1px solid transparent;
-            border-radius: 6px;
-            background: transparent;
-            color: var(--text-dim);
-            cursor: pointer;
-        }
-        .top-icon:hover { border-color: var(--panel-border); background: var(--panel-hover); color: var(--text); }
-        .top-avatar {
-            display: grid;
-            place-items: center;
-            width: 30px;
-            height: 30px;
-            border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--panel-border));
-            border-radius: 50%;
-            background: color-mix(in srgb, var(--accent) 12%, var(--panel));
-            color: var(--accent);
-            font: 750 11px var(--font-sans);
-        }
-        .mobile-menu { display: none; }
-        .theme-btn {
-            width: 34px;
-            height: 34px;
-            border: 1px solid transparent;
-            border-radius: 6px;
-            background: transparent;
-            color: var(--text-dim);
-        }
-        .theme-btn:hover { border-color: var(--panel-border); background: var(--panel-hover); color: var(--text); }
-
-        /* Language switcher. Text-only addition: same tokens and button size
-           as the existing topbar controls, no changes to the panel palette. */
         .lang-wrap { position: relative; }
-        .lang-btn { display: inline-flex; align-items: center; gap: 5px; width: auto; padding: 0 8px; }
-        .lang-btn svg { width: 14px; height: 14px; }
-        .lang-code { color: var(--text-dim); font: 650 9px var(--font-mono); letter-spacing: .04em; }
-        .lang-menu {
-            position: absolute; top: calc(100% + 6px); right: 0; z-index: 40;
-            width: 184px; padding: 5px; border: 1px solid var(--panel-border);
-            border-radius: 8px; background: var(--panel); box-shadow: var(--shadow-lg);
-        }
+        .lang-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; width: 184px; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); box-shadow: var(--shadow); }
         .lang-menu[hidden] { display: none !important; }
-        .lang-option {
-            display: flex; align-items: center; gap: 8px; width: 100%;
-            padding: 8px 9px; border: 0; border-radius: 5px; background: transparent;
-            color: var(--text-dim); text-align: left; font: 500 12px var(--font-sans); cursor: pointer;
-        }
-        .lang-option:hover { background: var(--panel-hover); color: var(--text); }
-        .lang-option.active { background: color-mix(in srgb, var(--accent) 9%, var(--panel)); color: var(--accent); }
-        .lang-option-code { margin-left: auto; color: var(--text-faint); font: 600 9px var(--font-mono); }
+        .lang-option { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 9px; border: 0; border-radius: 5px; background: transparent; color: var(--sub); text-align: left; font: 500 12px var(--font); cursor: pointer; }
+        .lang-option:hover { background: var(--hover); color: var(--text); }
+        .lang-option.active { background: color-mix(in srgb, var(--accent) 9%, var(--panel)); color: var(--blue-link); }
+        .lang-option-code { margin-left: auto; color: var(--muted); font: 600 9px var(--mono); }
         .lang-option.active .lang-option-code { color: var(--accent); }
         .lang-check { width: 12px; color: var(--accent); font-size: 10px; }
 
-        .main { width: 100%; max-width: 1490px; margin: 0 auto; padding: 40px 48px 72px; }
-        .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 33px; }
-        .page-head h1 { margin: 0 0 8px; font-size: 30px; font-weight: 700; line-height: 1.2; letter-spacing: -.045em; }
-        .page-head p { margin: 0; color: var(--text-dim); font-size: 13px; line-height: 1.6; }
-        .page-head .pill.primary { padding: 10px 14px; font-size: 13px; }
-
-        .card { border-radius: 8px; box-shadow: var(--card-shadow); border-color: var(--panel-border); }
-        .card-head { padding: 18px 20px; }
-        .card-title { margin: 0; font-family: var(--font-sans); font-style: normal; font-weight: 650; font-size: 17px; letter-spacing: -.02em; }
-        .card-actions { gap: 6px; flex-wrap: wrap; }
-        .pill {
-            padding: 7px 10px;
-            border-radius: 6px;
-            font-family: var(--font-sans);
-            font-size: 12px;
-            font-weight: 600;
-        }
-        .pill.primary {
-            background: var(--accent);
-            border-color: var(--accent);
-            color: var(--accent-fg);
-            box-shadow: none;
-        }
-        .pill.primary:hover {
-            background: var(--plak-blue-hover);
-            border-color: var(--plak-blue-hover);
-            color: var(--accent-fg);
-        }
-        html[data-theme="dark"] .pill.primary:hover {
-            background: #607dff;
-            border-color: #607dff;
-        }
-        .pill:disabled { opacity: .5; cursor: not-allowed; }
-
-        .filter-row { padding: 12px 20px; gap: 8px; border-bottom: 1px solid var(--panel-border); background: var(--panel); }
-        .filter-row .filter-input {
-            flex: 1;
-            min-width: 0;
-            padding: 8px 10px;
-            border: 1px solid var(--panel-border);
-            border-radius: 6px;
-            background: var(--input-bg);
-            color: var(--text);
-            font-family: var(--font-sans);
-            font-size: 12px;
-        }
-        .filter-row .filter-input:focus {
-            border-color: var(--accent);
-            outline: 0;
-            box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
-        }
-        .filter-row .filter-input::placeholder { color: var(--text-faint); }
-        .filter-kbd {
-            padding: 2px 5px;
-            border: 1px solid var(--panel-border);
-            border-radius: 4px;
-            color: var(--text-faint);
-            font: 500 10px var(--font-mono);
-        }
-        .filter-chip {
-            padding: 4px 6px;
-            border-radius: 4px;
-            background: var(--pill-wp-bg);
-            color: var(--pill-wp-fg);
-            font: 500 10px var(--font-mono);
-        }
-        .filter-chip-x { width: 16px; height: 16px; }
-        .filter-clear { color: var(--text-dim); }
-        .filter-clear:hover { background: var(--panel-hover); color: var(--text); }
-
-        .add-row { padding: 14px 20px; background: var(--bg-sunk); border-bottom: 1px solid var(--panel-border); }
-        .add-row input[type="text"] {
-            padding: 8px 10px;
-            border: 1px solid var(--panel-border);
-            border-radius: 6px;
-            background: var(--input-bg);
-            color: var(--text);
-            font-family: var(--font-sans);
-            font-size: 12px;
-        }
-        .add-row input[type="text"]:focus { border-color: var(--accent); outline: 0; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
-        .add-row .plain-toggle { color: var(--text-dim); font-size: 12px; }
-        .add-row .plain-toggle input { accent-color: var(--accent); }
-        .add-row.is-creating::before { background: var(--accent); }
-
-        .site-table-head {
-            display: grid;
-            grid-template-columns: minmax(0, 1fr) 90px 110px 80px 210px;
-            gap: 12px;
-            padding: 9px 20px;
-            border-bottom: 1px solid var(--panel-border);
-            background: var(--bg-sunk);
-            color: var(--text-faint);
-            font: 600 9px var(--font-mono);
-            letter-spacing: .05em;
-            text-transform: uppercase;
-        }
-        .site-table-head .right { text-align: right; }
-        .site-list {
-            grid-template-columns: minmax(0, 1fr) 90px 110px 80px 210px;
-            column-gap: 12px;
-        }
-        .site-row { padding: 11px 20px; }
-        .site-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-        .site-domain {
-            overflow: hidden;
-            color: var(--text);
-            font-family: var(--font-sans);
-            font-size: 13px;
-            font-weight: 650;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-        .site-domain:hover { color: var(--accent); }
-        .site-domain mark { background: color-mix(in srgb, var(--accent) 18%, transparent); color: inherit; }
-        .site-path {
-            display: block;
-            overflow: hidden;
-            color: var(--text-faint);
-            font: 500 10px var(--font-mono);
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-        .site-type {
-            justify-self: start;
-            min-width: 0;
-            padding: 3px 6px;
-            border-radius: 3px;
-            font: 600 9px var(--font-mono);
-            letter-spacing: .04em;
-        }
-        .site-modified, .site-size {
-            color: var(--text-dim);
-            font: 500 11px var(--font-mono);
-            text-align: left;
-            min-width: 0;
-        }
-        .site-size { color: var(--text-dim); }
-        .site-actions { display: flex; gap: 4px; justify-content: flex-end; opacity: 1; }
-        .site-action-btn {
-            display: inline-grid;
-            grid-template-areas: "stack";
-            place-items: center;
-            width: auto;
-            height: auto;
-            padding: 4px 6px;
-            border: 1px solid var(--panel-border);
-            border-radius: 4px;
-            background: var(--panel);
-            color: var(--text-dim);
-            font-family: var(--font-sans);
-            font-size: 10px;
-            font-weight: 600;
-            line-height: 1;
-            text-decoration: none;
-        }
-        .site-action-btn > * { grid-area: stack; }
-        .site-action-btn:hover { border-color: var(--accent); background: var(--panel); color: var(--accent); }
-        .site-action-btn.danger:hover { border-color: var(--danger); color: var(--danger); }
-        .site-action-btn:disabled { cursor: wait; }
-        .site-action-btn .btn-spinner { width: 10px; height: 10px; border: 1.5px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin .6s linear infinite; opacity: 0; pointer-events: none; }
-        .site-action-btn.loading .btn-label { opacity: 0; }
-        .site-action-btn.loading .btn-spinner { opacity: 1; }
-        .agent-badge { border-radius: 3px; font: 600 9px var(--font-mono); padding: 3px 5px; background: var(--pill-wp-bg); color: var(--pill-wp-fg); }
-        .site-list > .empty, .site-list > .loading { padding: 48px 20px; color: var(--text-dim); }
-        .empty-hint { margin-top: 5px; font: 500 11px var(--font-mono); color: var(--text-faint); }
-        .empty-hint code { background: var(--bg-sunk); padding: 1px 5px; border-radius: 3px; }
-
-        .card-foot {
-            padding: 12px 20px;
-            border-top: 1px solid var(--panel-border);
-            color: var(--text-faint);
-            font: 500 10px var(--font-mono);
-            letter-spacing: .03em;
-            text-transform: uppercase;
-        }
-        .services { gap: 16px; }
-        .dot { color: var(--text-dim); font-size: inherit; }
-        .dot::before { width: 5px; height: 5px; background: var(--text-faint); box-shadow: none; }
-        .services .dot:first-child::before { background: var(--plak-success); }
-        .dot.link:hover, .dot[role="button"]:hover { color: var(--accent); }
-        .refresh-btn { color: var(--text-dim); }
-        .refresh-btn:hover { background: var(--panel-hover); color: var(--text); }
-
-        .new-site-alert { padding: 10px 20px; background: color-mix(in srgb, var(--accent) 8%, var(--panel)); font-size: 12px; }
-        .new-site-alert-icon { width: 20px; height: 20px; background: var(--accent); color: var(--accent-fg); }
-        .new-site-alert-text strong { font-family: var(--font-mono); }
-        .new-site-alert-close { color: var(--text-dim); }
-
-        .site-detail { margin-top: 20px; padding: 20px 22px; }
-        .detail-head { gap: 10px; margin-bottom: 14px; }
-        .detail-title { font-family: var(--font-sans); font-style: normal; font-weight: 650; font-size: 22px; letter-spacing: -.03em; }
-        .detail-grid { grid-template-columns: 160px minmax(0, 1fr); gap: 8px 18px; margin-bottom: 16px; }
-        .detail-grid dt { color: var(--text-faint); font: 500 10px var(--font-mono); letter-spacing: .04em; text-transform: uppercase; }
-        .detail-grid dd { font-size: 13px; }
-        .detail-grid dd code { font-family: var(--font-mono); font-size: 11px; }
-        .detail-actions { gap: 6px; }
-        .detail-actions .site-action-btn { padding: 6px 9px; font-size: 11px; }
-        .site-detail h3 { margin: 18px 0 8px; font-size: 14px; font-weight: 650; letter-spacing: -.01em; }
-        .components { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--panel-border); }
-        .components-head { margin-bottom: 10px; }
-        .components-tabs { gap: 4px; }
-        .comp-tab { padding: 5px 8px; border-radius: 4px; font: 600 10px var(--font-mono); }
-        .comp-tab.active { background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent); }
-        .comp-hint, .comp-loading { color: var(--text-dim); font-size: 11px; }
-        .comp-row { padding: 8px 0; border-bottom: 1px solid var(--panel-border); }
-        .comp-title { font-weight: 600; }
-        .comp-slug, .comp-version { font-family: var(--font-mono); font-size: 10px; }
-        .comp-badge { border-radius: 3px; padding: 2px 6px; font: 600 9px var(--font-mono); }
-        .comp-badge.active { background: var(--pill-wp-bg); color: var(--pill-wp-fg); }
-        .comp-badge.mu { background: var(--pill-static-bg); color: var(--pill-static-fg); }
-        .comp-badge.update { background: var(--accent); color: var(--accent-fg); }
-        .console-input, .log-search, .log-select {
-            background: var(--input-bg);
-            border: 1px solid var(--panel-border);
-            border-radius: 6px;
-            font-family: var(--font-mono);
-            font-size: 11px;
-            color: var(--text);
-        }
-        .console-input:focus, .log-search:focus { border-color: var(--accent); outline: 0; }
-        .console-out { background: var(--bg-sunk); border: 1px solid var(--panel-border); border-radius: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text); }
-        .console-hist-btn, .log-level { border-radius: 4px; font-family: var(--font-mono); font-size: 10px; }
-        .trace pre, .log-trace pre { background: var(--bg-sunk); font-family: var(--font-mono); font-size: 10px; }
-        .traffic-card { background: var(--bg-sunk); border: 1px solid var(--panel-border); border-radius: 6px; }
-        .traffic-num { font-family: var(--font-mono); font-size: 16px; }
-        .traffic-label { font: 500 9px var(--font-mono); letter-spacing: .05em; }
-
-        .modal-backdrop { background: rgba(7, 15, 31, .58); }
-        html[data-theme="light"] .modal-backdrop { background: rgba(7, 15, 31, .42); }
-        .modal { border-radius: 10px; border: 1px solid var(--panel-border); box-shadow: var(--shadow-lg); }
-        .modal h3 { font-family: var(--font-sans); font-style: normal; font-weight: 650; font-size: 18px; letter-spacing: -.02em; }
-        .modal .modal-sub { color: var(--text-dim); font-size: 12px; }
-        .modal .modal-foot { color: var(--text-faint); font-family: var(--font-mono); font-size: 10px; }
-        .db-creds { background: var(--bg-sunk); border: 1px solid var(--panel-border); border-radius: 6px; }
-        .db-cred-row { font-family: var(--font-mono); font-size: 11px; }
-        .db-cred-label { color: var(--text-faint); }
-        .snackbar { background: #111d37; color: #ffffff; border: 1px solid #334260; border-radius: 8px; font-family: var(--font-sans); font-size: 12px; box-shadow: 0 12px 28px rgba(13, 31, 63, .18); }
-        .snackbar.error { background: var(--danger); border-color: var(--danger); }
-
-        /* Overview stats */
-        .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 15px; margin-bottom: 20px; }
-        .stat { min-height: 104px; padding: 18px 20px; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--panel); }
-        .stat-top { display: flex; align-items: center; justify-content: space-between; color: var(--text-dim); font-size: 12px; font-weight: 600; }
-        .stat-top span { color: var(--text-faint); }
-        .stat-n { margin-top: 11px; color: var(--text); font: 600 30px var(--font-mono); letter-spacing: -.04em; line-height: 1.2; }
-        .stat-cap { margin-top: 4px; color: var(--text-faint); font-size: 11px; }
-
         /* Editor picker */
         .editor-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
-        .editor-search { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 200px; padding: 9px 11px; border: 1px solid var(--panel-border); border-radius: 6px; background: var(--bg-sunk); color: var(--text-faint); font-size: 12px; }
-        .editor-search svg { width: 15px; height: 15px; flex: none; }
-        .editor-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; }
-        .editor-search kbd { padding: 2px 5px; border: 1px solid var(--panel-border); border-radius: 4px; font: 500 10px var(--font-mono); }
-        .editor-select { padding: 8px 10px; border: 1px solid var(--panel-border); border-radius: 6px; background: var(--input-bg); color: var(--text-dim); font: 600 11px var(--font-sans); }
-        .editor-segment { display: inline-flex; overflow: hidden; border: 1px solid var(--panel-border); border-radius: 6px; }
-        .editor-segment button { padding: 8px 10px; border: 0; background: transparent; color: var(--text-dim); font: 600 11px var(--font-sans); cursor: pointer; }
+        .editor-segment { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+        .editor-segment button { padding: 8px 10px; border: 0; background: transparent; color: var(--sub); font: 600 12px var(--font); cursor: pointer; }
         .editor-segment button.active { background: color-mix(in srgb, var(--accent) 10%, var(--panel)); color: var(--accent); }
         .editor-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
-        .editor-card { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--panel); cursor: pointer; }
-        .editor-card:hover { border-color: color-mix(in srgb, var(--accent) 35%, var(--panel-border)); }
-        .editor-preview { height: 118px; padding: 10px; border-bottom: 1px solid var(--panel-border); background: var(--bg-sunk); }
-        .editor-preview-page { height: 100%; padding: 10px 12px; overflow: hidden; border: 1px solid var(--panel-border); border-radius: 4px; background: #ffffff; color: #17213a; }
+        .editor-card { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); cursor: pointer; }
+        .editor-card:hover { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+        .editor-preview { height: 118px; padding: 10px; border-bottom: 1px solid var(--border); background: var(--soft); }
+        .editor-preview-page { height: 100%; padding: 10px 12px; overflow: hidden; border: 1px solid var(--border); border-radius: 4px; background: #ffffff; color: #17213a; }
         html[data-theme="dark"] .editor-preview-page { background: #0b0b0d; color: #fafafa; }
-        .editor-preview-nav { display: flex; align-items: center; justify-content: space-between; padding-bottom: 5px; border-bottom: 1px solid #edf0f4; color: #5e6a80; font: 500 7px var(--font-mono); }
+        .editor-preview-nav { display: flex; align-items: center; justify-content: space-between; padding-bottom: 5px; border-bottom: 1px solid #edf0f4; color: #5e6a80; font: 500 7px var(--mono); }
         html[data-theme="dark"] .editor-preview-nav { border-bottom-color: #232327; color: #a3a3a3; }
-        .editor-preview-nav b { color: #17213a; font: 700 8px var(--font-sans); letter-spacing: -.02em; }
+        .editor-preview-nav b { color: #17213a; font: 700 8px var(--font); letter-spacing: -.02em; }
         html[data-theme="dark"] .editor-preview-nav b { color: #fafafa; }
         .editor-preview-hero { margin-top: 8px; color: #17213a; font-size: 12px; font-weight: 700; line-height: 1.1; letter-spacing: -.035em; }
         html[data-theme="dark"] .editor-preview-hero { color: #fafafa; }
@@ -7508,225 +7230,230 @@ if (is_file($__plak_connect_file)) {
         .editor-card-body { display: flex; flex-direction: column; gap: 7px; padding: 12px 14px 14px; }
         .editor-card-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
         .editor-card-title b { overflow: hidden; color: var(--text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-        .editor-card-meta { display: flex; justify-content: space-between; gap: 8px; color: var(--text-faint); font: 500 10px var(--font-mono); }
+        .editor-card-meta { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font: 500 10px var(--mono); }
         .editor-card-actions { display: flex; gap: 5px; flex-wrap: wrap; }
-        .editor-card-actions .site-action-btn.primary { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); }
-        .editor-card-actions .site-action-btn.primary:hover { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); filter: brightness(1.06); }
         .editor-grid.is-list { grid-template-columns: 1fr; }
         .editor-grid.is-list .editor-card { flex-direction: row; align-items: center; }
-        .editor-grid.is-list .editor-preview { width: 150px; height: 92px; flex: none; border-right: 1px solid var(--panel-border); border-bottom: 0; }
+        .editor-grid.is-list .editor-preview { width: 150px; height: 92px; flex: none; border-right: 1px solid var(--border); border-bottom: 0; }
         .editor-grid.is-list .editor-card-body { flex: 1; flex-direction: row; align-items: center; gap: 16px; padding: 12px 14px; }
         .editor-grid.is-list .editor-card-actions { margin-left: auto; }
-        .editor-empty { display: grid; place-items: center; gap: 7px; padding: 42px 20px; border: 1px dashed var(--panel-border); border-radius: 8px; background: var(--bg-sunk); text-align: center; }
-        .editor-empty .empty-icon { display: grid; place-items: center; width: 40px; height: 40px; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--panel); color: var(--text-faint); font: 600 14px var(--font-mono); }
+        .editor-empty { display: grid; place-items: center; gap: 7px; padding: 42px 20px; border: 1px dashed var(--border); border-radius: 8px; background: var(--soft); text-align: center; }
+        .editor-empty .empty-icon { display: grid; place-items: center; width: 40px; height: 40px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--muted); font: 600 14px var(--mono); }
         .editor-empty b { color: var(--text); font-size: 13px; }
-        .editor-empty p { max-width: 420px; margin: 0; color: var(--text-dim); font-size: 12px; line-height: 1.55; }
+        .editor-empty p { max-width: 420px; margin: 0; color: var(--sub); font-size: 12px; line-height: 1.55; }
         .editor-section-label { margin: 22px 0 9px; color: var(--text); font-size: 14px; font-weight: 650; letter-spacing: -.01em; }
-        .editor-recent { overflow: hidden; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--panel); }
-        .editor-recent-row { display: grid; grid-template-columns: minmax(0, 1fr) 90px 110px 120px; gap: 12px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--panel-border); font-size: 12px; }
+        .editor-recent { overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+        .editor-recent-row { display: grid; grid-template-columns: minmax(0, 1fr) 90px 110px 120px; gap: 12px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 12px; }
         .editor-recent-row:last-child { border-bottom: 0; }
         .editor-recent-row > div { min-width: 0; }
         .editor-recent-row b { display: block; overflow: hidden; color: var(--text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-        .editor-recent-row > div span { display: block; overflow: hidden; margin-top: 2px; color: var(--text-faint); font: 500 10px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-        .editor-recent-row > span { color: var(--text-dim); font: 500 10px var(--font-mono); }
+        .editor-recent-row > div span { display: block; overflow: hidden; margin-top: 2px; color: var(--muted); font: 500 10px var(--mono); text-overflow: ellipsis; white-space: nowrap; }
+        .editor-recent-row > span { color: var(--sub); font: 500 10px var(--mono); }
         .editor-recent-row .site-action-btn { justify-self: end; }
-        .editor-hint { margin: 14px 0 0; color: var(--text-faint); font-size: 11px; line-height: 1.55; }
-        .editor-hint code { font-family: var(--font-mono); font-size: 10px; }
+        .editor-hint { margin: 14px 0 0; color: var(--muted); font-size: 11px; line-height: 1.55; }
+        .editor-hint code { font-family: var(--mono); font-size: 10px; }
 
-        /* Services */
-        .services-summary { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--bg-sunk); margin-bottom: 16px; color: var(--text-dim); font: 500 11px var(--font-mono); }
-        .svc-chip { display: inline-flex; align-items: center; gap: 5px; color: var(--text-dim); }
-        .svc-chip i { width: 6px; height: 6px; border-radius: 50%; background: var(--text-faint); flex: none; }
-        .svc-chip.running i { background: var(--plak-success); }
-        .svc-chip.stopped i { background: var(--plak-warning); }
-        .svc-summary-text { margin-left: auto; color: var(--text); }
-        .services-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
-        .service-card { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--panel); }
-        .service-head { display: flex; align-items: flex-start; gap: 10px; }
-        .service-icon { display: grid; place-items: center; width: 32px; height: 32px; flex: none; border: 1px solid var(--panel-border); border-radius: 6px; background: var(--bg-sunk); color: var(--text); font: 700 11px var(--font-mono); }
-        .service-head b { display: block; color: var(--text); font-size: 13px; letter-spacing: -.02em; }
-        .service-head .role { display: block; margin-top: 2px; color: var(--text-faint); font-size: 10px; }
-        .svc-status { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; flex: none; color: var(--plak-success); font: 600 9px var(--font-mono); text-transform: uppercase; letter-spacing: .03em; }
-        .svc-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-        .svc-status.stopped { color: var(--plak-warning); }
-        .svc-status.unknown { color: var(--text-faint); }
-        .service-rows { display: grid; gap: 6px; color: var(--text-dim); font: 500 10px var(--font-mono); }
-        .service-row { display: flex; justify-content: space-between; gap: 10px; padding-top: 6px; border-top: 1px solid var(--panel-border); }
-        .service-row span:last-child { color: var(--text); text-align: right; overflow-wrap: anywhere; }
-        .service-actions { display: flex; gap: 5px; flex-wrap: wrap; margin-top: auto; }
-        .service-actions .site-action-btn.primary { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); }
-        .service-actions .site-action-btn.primary:hover { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); filter: brightness(1.06); }
-        .service-actions .site-action-btn:disabled { opacity: .42; cursor: not-allowed; }
-        .service-hint { margin: 0; color: var(--plak-warning); font-size: 10px; line-height: 1.5; }
-        .services-stack { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
-        .stack-item { padding: 12px 14px; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--panel); }
-        .stack-item span { display: block; color: var(--text-faint); font: 500 9px var(--font-mono); text-transform: uppercase; letter-spacing: .05em; }
-        .stack-item b { display: block; margin-top: 5px; color: var(--text); font-size: 12px; font-weight: 600; }
-
-        .ctx-svc.is-running::before { background: var(--plak-success); }
-        .ctx-svc.is-stopped::before { background: var(--plak-warning); }
-        .ctx-svc.is-unknown::before { background: var(--text-faint); }
-        .dot.is-running::before { background: var(--plak-success); }
-        .dot.is-stopped::before { background: var(--plak-warning); }
-        .dot.is-unknown::before { background: var(--text-faint); }
+        /* Native modal focus, Escape and return to the invoking control. */
+        body:has(dialog[open]) { overflow: hidden; }
+        dialog.modal-backdrop { margin: 0; border: none; padding: 12px; background: transparent; color: var(--text); width: 100%; max-width: none; height: 100%; max-height: none; }
+        dialog.modal-backdrop[open] { display: grid; place-items: center; grid-template-columns: minmax(0,1fr); }
+        dialog::backdrop { background: rgb(11 20 43 / 44%); backdrop-filter: blur(2px); }
+        .modal { max-width: 100%; width: 520px; padding: 22px; max-height: calc(100dvh - 28px); overflow-y: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
+        .modal :is(h2,h3) { font-size: 19px; margin-bottom: 12px; }
+        .modal-sub { margin-bottom: 14px; }
+        .modal-foot { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 10px; margin-top: 18px; color: var(--sub); font-size: 12px; }
+        .modal-foot .comp-actions { margin-left: auto; }
+        .modal label:not(.plain-toggle) { display: grid; gap: 6px; font-weight: 600; }
+        .modal input[type=file] { padding: 6px; }
+        .plain-toggle { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; }
+        .mail-modal { width: 820px; }
+        .mail-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+        .mail-controls .log-search { flex-basis: 170px; }
+        .db-cred-row { display: flex; gap: 15px; padding-block: 12px; border-bottom: 1px solid var(--border); }
+        .db-cred-label { color: var(--sub); min-width: 90px; }
+        .snackbar { position: fixed; bottom: 14px; left: 0; right: 0; margin: auto; width: fit-content; max-width: 90vw; background: #111d37; color: white; z-index: 70; padding: 12px 16px; border-radius: 8px; box-shadow: var(--shadow); overflow-wrap: anywhere; pointer-events: none; }
+        .snackbar:empty { display: none; }
+        .snackbar.error { background: #b52b43; }
+        .btn-spinner { display: inline-block; width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-top-color: transparent; animation: spin .65s linear infinite; }
+        @keyframes spin { to { transform: rotate(1turn); } }
+        .lang-menu { max-height: calc(100dvh - var(--top) - var(--context)); overflow-y: auto; }
+        .editor-search { flex: 1; }
+        .editor-segment .active { box-shadow: inset 0 -2px var(--accent); }
+        .editor-preview { user-select: none; }
 
         /* Command palette */
-        .palette-backdrop { align-items: flex-start; padding-top: 10vh; }
-        .palette { display: flex; flex-direction: column; width: min(620px, 92vw); max-height: 80vh; overflow: hidden; border: 1px solid var(--panel-border); border-radius: 10px; background: var(--panel); box-shadow: var(--shadow-lg); }
-        .palette-input-row { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--panel-border); }
-        .palette-input-row svg { width: 18px; height: 18px; flex: none; color: var(--text-faint); }
-        .palette-input-row input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font: 500 14px var(--font-sans); }
-        .palette-input-row input::placeholder { color: var(--text-faint); }
-        .palette-kbd { padding: 3px 6px; border: 1px solid var(--panel-border); border-radius: 4px; color: var(--text-faint); font: 500 9px var(--font-mono); }
+        .palette-input-row input { flex: 1; }
+        .palette-input-row .palette-kbd { min-height: 32px; color: var(--sub); }
+        .palette .palette-row.selected { color: var(--blue-link); box-shadow: inset 3px 0 var(--accent); }
+        .palette .palette-row.selected small { color: var(--sub); }
+        .palette .palette-foot { flex-wrap: wrap; }
+        .palette .palette-row { overflow-wrap: anywhere; }
+        .palette { display: flex; flex-direction: column; width: min(620px, 92vw); max-height: 80vh; overflow: hidden; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); box-shadow: var(--shadow); }
+        .palette-input-row { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+        .palette-input-row svg { width: 18px; height: 18px; flex: none; color: var(--muted); }
+        .palette-input-row input::placeholder { color: var(--muted); }
+        .palette-kbd { padding: 3px 6px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font: 500 9px var(--mono); }
         .palette-results { overflow: auto; padding: 6px; }
-        .palette-group { padding: 9px 10px 4px; color: var(--text-faint); font: 600 9px var(--font-mono); letter-spacing: .07em; text-transform: uppercase; }
+        .palette-group { padding: 9px 10px 4px; color: var(--muted); font: 600 9px var(--mono); letter-spacing: .07em; text-transform: uppercase; }
         .palette-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
         .palette-row:hover, .palette-row.selected { background: color-mix(in srgb, var(--accent) 10%, var(--panel)); color: var(--accent); }
-        .palette-icon { display: grid; place-items: center; width: 22px; height: 22px; flex: none; border: 1px solid var(--panel-border); border-radius: 4px; color: var(--text-dim); font: 600 8px var(--font-mono); }
+        .palette-icon { display: grid; place-items: center; width: 22px; height: 22px; flex: none; border: 1px solid var(--border); border-radius: 4px; color: var(--sub); font: 600 8px var(--mono); }
         .palette-row b { display: block; font-size: 12px; font-weight: 600; }
-        .palette-row small { display: block; margin-top: 2px; color: var(--text-dim); font-size: 10px; }
+        .palette-row small { display: block; margin-top: 2px; color: var(--sub); font-size: 10px; }
         .palette-row.selected small { color: color-mix(in srgb, var(--accent) 75%, var(--text)); }
-        .palette-hint { margin-left: auto; color: var(--text-faint); font: 500 9px var(--font-mono); white-space: nowrap; }
-        .palette-foot { display: flex; gap: 16px; padding: 9px 16px; border-top: 1px solid var(--panel-border); background: var(--bg-sunk); color: var(--text-faint); font: 500 9px var(--font-mono); }
-        .palette-empty { padding: 26px 18px; color: var(--text-dim); text-align: center; font-size: 12px; }
+        .palette-hint { margin-left: auto; color: var(--muted); font: 500 9px var(--mono); white-space: nowrap; }
+        .palette-foot { display: flex; gap: 16px; padding: 9px 16px; border-top: 1px solid var(--border); background: var(--soft); color: var(--muted); font: 500 9px var(--mono); }
+        .palette-empty { padding: 26px 18px; color: var(--sub); text-align: center; font-size: 12px; }
 
         /* Shortcuts sheet */
         .shortcuts-modal { width: min(620px, 92vw); }
         .shortcut-list { display: grid; gap: 0; margin: 14px 0 0; }
-        .shortcut-list > div { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 9px 0; border-bottom: 1px solid var(--panel-border); font-size: 12px; }
+        .shortcut-list > div { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
         .shortcut-list > div:last-child { border-bottom: 0; }
-        .shortcut-list dt { color: var(--text-dim); }
+        .shortcut-list dt { color: var(--sub); }
         .shortcut-list dd { margin: 0; color: var(--text); }
-        .shortcut-list kbd { display: inline-block; margin-left: 4px; padding: 2px 5px; border: 1px solid var(--panel-border); border-radius: 4px; background: var(--bg-sunk); color: var(--text); font: 500 10px var(--font-mono); }
+        .shortcut-list kbd { display: inline-block; margin-left: 4px; padding: 2px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--soft); color: var(--text); font: 500 10px var(--mono); }
 
         /* Service log drawer */
         .logs-modal { display: flex; flex-direction: column; width: min(760px, 94vw); max-height: 86vh; }
-        .logs-modal .logs-file { color: var(--text-faint); font: 500 10px var(--font-mono); margin-bottom: 8px; overflow-wrap: anywhere; }
+        .logs-modal .logs-file { color: var(--muted); font: 500 10px var(--mono); margin-bottom: 8px; overflow-wrap: anywhere; }
         .logs-modal pre { flex: 1; min-height: 180px; max-height: 60vh; overflow: auto; margin: 0; }
 
-        @media (max-width: 1180px) {
-            .main { padding: 34px 28px 64px; }
-            .topbar { padding: 0 24px; }
-            .top-search { min-width: 0; }
-            .top-search span, .top-search kbd { display: none; }
-        }
-        @media (max-width: 900px) {
-            .app { display: block; }
-            .sidebar {
-                position: fixed;
-                top: 30px;
-                left: 0;
-                width: 244px;
-                height: calc(100vh - 30px);
-                transform: translateX(-110%);
-                transition: transform .2s ease;
-                box-shadow: 0 18px 46px rgba(0, 0, 0, .18);
-                z-index: 50;
-            }
-            .sidebar.open { transform: translateX(0); }
-            .sidebar-backdrop {
-                display: block;
-                position: fixed;
-                inset: 30px 0 0 0;
-                z-index: 45;
-                background: rgba(7, 15, 31, .42);
-            }
-            .mobile-menu { display: grid; }
-            .topbar { padding: 0 16px; }
-            .main { padding: 28px 18px 56px; }
-            .page-head { flex-direction: column; gap: 14px; }
-            .top-search { display: none; }
-            .site-table-head { display: none; }
-            .site-list { grid-template-columns: minmax(0, 1fr) auto auto; }
-            .site-modified, .site-size { display: none; }
-            .site-row { padding: 10px 16px; }
-            .site-actions { grid-column: 3; }
-            .card-head { padding: 14px 16px; }
-            .filter-row, .add-row { padding-left: 16px; padding-right: 16px; }
-            .card-foot { padding: 10px 16px; }
-            .local-context .ctx-services { display: none; }
-            .local-context { padding: 0 10px; font-size: 10px; gap: 7px; }
-        }
-        @media (max-width: 1180px) {
-            .stats, .services-grid, .editor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        @media (max-width:  1180px) {
+            .editor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             .editor-recent-row { grid-template-columns: minmax(0, 1fr) 80px 100px 110px; }
         }
-        @media (max-width: 900px) {
-            .stats, .services-grid, .editor-grid, .services-stack { grid-template-columns: 1fr; }
+
+        @media (max-width:  900px) {
+            .editor-grid { grid-template-columns: 1fr; }
             .editor-grid.is-list .editor-card { flex-direction: column; align-items: stretch; }
-            .editor-grid.is-list .editor-preview { width: auto; height: 90px; border-right: 0; border-bottom: 1px solid var(--panel-border); }
+            .editor-grid.is-list .editor-preview { width: auto; height: 90px; border-right: 0; border-bottom: 1px solid var(--border); }
             .editor-grid.is-list .editor-card-body { flex-direction: column; align-items: stretch; gap: 7px; }
             .editor-grid.is-list .editor-card-actions { margin-left: 0; }
             .editor-recent-row { grid-template-columns: minmax(0, 1fr) 110px; }
             .editor-recent-row > span { display: none; }
         }
-        @media (max-width: 620px) {
-            .page-head h1 { font-size: 26px; }
-            .lang-btn { padding: 0 6px; }
-            .lang-btn .lang-code { display: none; }
-            .local-context .ctx-link { font-size: 0; }
-            .local-context .ctx-link::after { content: "Cloud ↗"; font-size: 10px; }
+
+        @media (max-width:  620px) {
             .editor-toolbar { align-items: stretch; }
             .editor-search { flex-basis: 100%; }
             .editor-select, .editor-segment { flex: 1; }
             .editor-segment button { flex: 1; }
             .palette { width: 100%; max-height: 86vh; }
-            .palette-backdrop { padding: 6vh 10px 10px; }
             .shortcut-list > div { align-items: flex-start; flex-direction: column; gap: 5px; }
+        }
+        @media (max-width: 1110px) {
+            .comp-list .comp-row { grid-template-columns: minmax(0,1fr) auto; }
+            .comp-row > .comp-actions { grid-column: 1/-1; justify-content: flex-start; }
+        }
+        @media (max-width: 760px) {
+            .mail-list .mail-row { grid-template-columns: minmax(0,1fr); }
+            .mail-row-meta, .mail-head, .console-form { flex-wrap: wrap; }
+            .mail-row-meta .mail-date { flex-shrink: 1; }
+            .modal { padding: 16px; }
+            .top-search { border: none; background: transparent; }
+            .lang-menu { display: grid; grid-template-columns: 1fr 1fr; width: min(292px, calc(100vw - 28px)); }
+            .lang-option { gap: 4px; padding-inline: 6px; }
+            .head-actions .btn { white-space: normal; line-height: 1.35; }
+            .comp-row > .comp-version { max-width: 12ch; }
+            .comp-list .comp-row { padding-inline: 12px; }
+            .stat-top { overflow-wrap: anywhere; }
+            .detail-content .link { white-space: normal; }
+        }
+        @media (max-width: 480px) {
+            .ctx-host { white-space: normal; line-height: 1.15; }
+            .top-actions .help { display: inline-grid; }
+            .crumbs a { flex-shrink: 1; }
+            .palette-hint { display: none; }
+        }
+        @media (max-height: 400px) {
+            .palette .palette-foot { display: none; }
+            .palette-input-row { padding-block: 8px; }
+            .snackbar { bottom: 4px; padding: 6px; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            * { animation: none !important; transition: none !important; }
         }
     </style>
 </head>
 <body x-data="dashboard">
-    <div class="local-context" aria-label="Local environment">
+    <svg aria-hidden="true" style="display:none">
+        <symbol id="i-web" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="M2 9h20M5 6h1M9 6h1"/></symbol>
+        <symbol id="i-disk" viewBox="0 0 24 24"><path d="M2.5 14 6 4h12l3.5 10M6 17h.2m3 0h.2"/><rect x="2.5" y="13" width="19" height="8" rx="2"/></symbol>
+        <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.1M7 17.5h.1"/></symbol>
+        <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="2.8"/><path d="M4 5v14c0 1.5 3.6 2.8 8 2.8s8-1.3 8-2.8V5M4 12c0 1.5 3.6 2.8 8 2.8s8-1.3 8-2.8"/></symbol>
+        <symbol id="i-mail" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></symbol>
+        <symbol id="i-upload" viewBox="0 0 24 24"><path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M12 3v12M7 8l5-5 5 5"/></symbol>
+        <symbol id="i-right" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+        <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M6 18 18 6H8m10 0v10"/></symbol>
+        <symbol id="i-out" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3m-3 10v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+        <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7.5"/><path d="m16.5 16.5 5 5"/></symbol>
+        <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M5 9h.1M8.5 9h.1M12 9h.1M15.5 9h.1M19 9h.1M5 12h.1M8.5 12h.1M12 12h.1M15.5 12h.1M19 12h.1M8.5 15h7"/></symbol>
+        <symbol id="i-login" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 7l5 5-5 5m5-5H3"/></symbol>
+        <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3"/><rect x="9" y="2" width="6" height="5" rx="1.4"/></symbol>
+        <symbol id="i-more" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.55"/><circle cx="12" cy="12" r="1.55"/><circle cx="19" cy="12" r="1.55"/></g></symbol>
+        <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+        <symbol id="i-sort" viewBox="0 0 24 24"><path d="M7 4v16m-4-4 4 4 4-4M17 20V4m-4 4 4-4 4 4"/></symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 15.4-5.4L21 9m0-6v6h-6m6 4a9 9 0 0 1-15.4 5.4L3 15m0 6v-6h6"/></symbol>
+        <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+        <symbol id="i-download" viewBox="0 0 24 24"><path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M12 3v12m-5-5 5 5 5-5"/></symbol>
+        <symbol id="i-checkCircle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+        <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M6 19a4.8 4.8 0 0 1-.4-9.5A6.6 6.6 0 0 1 18.4 9a5.1 5.1 0 0 1-.4 10Z"/></symbol>
+        <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></symbol>
+        <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="13" rx="3"/><path d="M12 7V3H8M8 12v2m8-2v2M2 12v3m20-3v3"/></symbol>
+    </svg>
+    <a class="skip" href="#main" :inert="sidebarOpen" @click.prevent="focusPage()">Skip to content</a>
+    <div class="local-context" role="region" aria-label="Local environment" :inert="sidebarOpen">
         <span class="ctx-local"><span class="ctx-dot"></span>LOCAL</span>
         <span class="ctx-host">plak.localhost<?= $__plak_site_port_suffix ?></span>
         <span class="ctx-sep">·</span>
         <span class="ctx-services">
-            <span class="ctx-svc" :class="'is-' + serviceStatus('caddy')" title="Caddy is serving this dashboard">Caddy</span>
-            <a class="ctx-svc" :class="'is-' + serviceStatus('mariadb')" :href="adminerUrl" target="_blank" rel="noopener">MariaDB</a>
-            <a class="ctx-svc" :class="'is-' + serviceStatus('mailpit')" :href="mailpitUrl" target="_blank" rel="noopener">Mailpit</a>
+            <a class="ctx-svc" :class="'is-' + serviceStatus('caddy')" href="#/services">Caddy<span class="sr" x-text="serviceStatusLabel('caddy')"></span></a>
+            <a class="ctx-svc" :class="'is-' + serviceStatus('mariadb')" :href="adminerUrl" target="_blank" rel="noopener">MariaDB<span class="sr" x-text="serviceStatusLabel('mariadb')"></span></a>
+            <a class="ctx-svc" :class="'is-' + serviceStatus('mailpit')" :href="mailpitUrl" target="_blank" rel="noopener">Mailpit<span class="sr" x-text="serviceStatusLabel('mailpit')"></span></a>
         </span>
         <a class="ctx-link" href="<?= htmlspecialchars($__plak_panel_url, ENT_QUOTES) ?>" target="_blank" rel="noopener">Open cloud panel ↗</a>
     </div>
     <div class="app">
-        <aside class="sidebar" :class="{ open: sidebarOpen }">
-            <a class="sidebar-brand" href="/">
+        <div class="sidebar" id="navigation" x-ref="sidebar" :class="{ open: sidebarOpen }" :role="sidebarOpen ? 'dialog' : 'complementary'" :aria-modal="sidebarOpen ? 'true' : null" aria-label="Main navigation" @keydown.tab="sidebarTab($event)">
+            <a class="sidebar-brand" href="#/" @click.prevent="setView('overview')">
                 <svg class="brand-cloud" viewBox="0 0 375 156" aria-hidden="true"><path fill="currentColor" d="M 368.640625 128.355469 L 200.929688 128.355469 C 197.421875 128.355469 194.574219 125.519531 194.574219 122.015625 C 194.574219 118.511719 197.421875 115.675781 200.929688 115.675781 L 323.390625 115.675781 C 326.898438 115.675781 329.742188 112.835938 329.742188 109.335938 C 329.742188 105.832031 326.898438 102.992188 323.390625 102.992188 L 310.15625 102.992188 C 307.757812 86.25 297.835938 71.125 279.460938 67.597656 C 279.945312 64.574219 280.203125 61.472656 280.203125 58.3125 C 280.203125 26.152344 254.082031 0.0859375 221.859375 0.0859375 C 193.839844 0.0859375 170.4375 19.800781 164.8125 46.085938 L 164.808594 46.085938 C 156.394531 41.386719 146.695312 38.710938 136.367188 38.710938 C 113.375 38.710938 93.488281 51.988281 83.984375 71.285156 L 6.363281 71.285156 C 2.851562 71.285156 0.0078125 74.125 0.0078125 77.625 C 0.0078125 81.125 2.851562 83.964844 6.363281 83.964844 L 128.820312 83.964844 C 132.332031 83.964844 135.175781 86.804688 135.175781 90.308594 C 135.175781 93.8125 132.332031 96.648438 128.820312 96.648438 L 51.609375 96.648438 C 48.101562 96.648438 45.257812 99.488281 45.257812 102.992188 C 45.257812 106.496094 48.101562 109.335938 51.609375 109.335938 L 79.355469 109.335938 C 85.046875 135.535156 108.410156 155.164062 136.367188 155.164062 L 280.859375 155.164062 C 289.902344 153.535156 297.003906 148.257812 302.015625 141.039062 L 368.640625 141.039062 C 372.148438 141.039062 374.992188 138.199219 374.992188 134.699219 C 374.992188 131.195312 372.148438 128.355469 368.640625 128.355469 "/></svg>
                 <span class="brand-name">Plak<b>.</b></span>
                 <span class="product-pill">LOCAL</span>
             </a>
+            <button type="button" class="icon-btn nav-close" @click="closeSidebar()" aria-label="Close navigation"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
             <div class="theme-line"></div>
             <div class="sidebar-nav">
                 <div class="side-label">Local workspace</div>
-                <nav class="side-nav">
-                    <a class="side-link" :class="{ active: view === 'overview' && !detailSite }" href="#/" @click.prevent="setView('overview')">
-                        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                <nav class="side-nav" aria-label="Local workspace">
+                    <a class="side-link" :class="{ active: view === 'overview' }" :aria-current="view === 'overview' ? 'page' : null" href="#/" @click.prevent="setView('overview')">
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
                         <span>Overview</span>
                     </a>
-                    <a class="side-link" :class="{ active: view === 'websites' || detailSite }" href="#/websites" @click.prevent="setView('websites')">
-                        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
+                    <a class="side-link" :class="{ active: view === 'websites' || view === 'site' }" :aria-current="view === 'websites' || view === 'site' ? 'page' : null" href="#/websites" @click.prevent="setView('websites')">
+                        <svg class="icon" aria-hidden="true"><use href="#i-web"/></svg>
                         <span>Websites</span>
-                        <span class="side-count" x-text="sites.length"></span>
+                        <span class="side-count" x-text="sites.length" aria-hidden="true"></span>
                     </a>
                 </nav>
                 <div class="side-label">Tools</div>
-                <nav class="side-nav">
-                    <a class="side-link" :class="{ active: view === 'editor' }" href="#/editor" @click.prevent="setView('editor')">
+                <nav class="side-nav" aria-label="Tools">
+                    <a class="side-link" :class="{ active: view === 'editor' }" :aria-current="view === 'editor' ? 'page' : null" href="#/editor" @click.prevent="setView('editor')">
                         <svg viewBox="0 0 24 24"><path d="m8 6-6 6 6 6M16 6l6 6-6 6"/></svg>
                         <span>Editor</span>
                     </a>
                     <a class="side-link" :href="adminerUrl" target="_blank" rel="noopener">
                         <svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="2.5"/><path d="M4 5v14c0 1.4 3.6 2.5 8 2.5s8-1.1 8-2.5V5"/><path d="M4 12c0 1.4 3.6 2.5 8 2.5s8-1.1 8-2.5"/></svg>
-                        <span>Database</span>
+                        <span>Database</span><span class="nav-end"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></span>
                     </a>
                     <a class="side-link" :href="mailpitUrl" target="_blank" rel="noopener">
                         <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>
-                        <span>Mail</span>
+                        <span>Mail</span><span class="nav-end"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></span>
                     </a>
                 </nav>
                 <div class="side-label">System</div>
-                <nav class="side-nav">
-                    <a class="side-link" :class="{ active: view === 'services' }" href="#/services" @click.prevent="setView('services')">
+                <nav class="side-nav" aria-label="System">
+                    <a class="side-link" :class="{ active: view === 'services' }" :aria-current="view === 'services' ? 'page' : null" href="#/services" @click.prevent="setView('services')">
                         <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg>
                         <span>Services</span>
                     </a>
@@ -7735,735 +7462,754 @@ if (is_file($__plak_connect_file)) {
             <div class="sidebar-foot">
                 <a class="workspace-card" href="#/" @click.prevent="setView('overview')">
                     <span class="workspace-avatar">L</span>
-                    <span class="workspace-meta"><b>Local machine</b><span>plak.localhost</span></span>
+                    <span class="workspace-meta"><b>Local machine</b><span>plak.localhost<wbr><span class="port"><?= $__plak_site_port_suffix ?></span></span></span>
                     <span class="workspace-chev">›</span>
                 </a>
                 <button class="side-link" type="button" @click="shortcutsOpen = true">
                     <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h6M16 14h1"/></svg>
                     <span>Keyboard shortcuts</span>
                 </button>
-                <a class="side-cloud" href="<?= htmlspecialchars($__plak_panel_url, ENT_QUOTES) ?>" target="_blank" rel="noopener">Open cloud panel <span>↗</span></a>
+                <a class="side-link" href="<?= htmlspecialchars($__plak_panel_url, ENT_QUOTES) ?>" target="_blank" rel="noopener"><svg class="icon" aria-hidden="true"><use href="#i-cloud"/></svg>Open cloud panel <span class="nav-end" aria-hidden="true">↗</span></a>
             </div>
-        </aside>
-        <div class="sidebar-backdrop" x-show="sidebarOpen" @click="sidebarOpen = false" x-cloak></div>
-        <div class="workspace">
+        </div>
+        <div class="sidebar-backdrop" x-show="sidebarOpen" @click="closeSidebar()" x-cloak></div>
+        <div class="workspace" :inert="sidebarOpen">
             <header class="topbar">
-                <div class="crumbs">
-                    <button type="button" class="top-icon mobile-menu" @click="sidebarOpen = !sidebarOpen" aria-label="Open navigation">
+                <nav class="crumbs" aria-label="Breadcrumb">
+                    <button type="button" class="top-icon mobile-menu" x-ref="menuToggle" @click="openSidebar()" aria-controls="navigation" :aria-expanded="sidebarOpen" aria-label="Open navigation">
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
                     </button>
-                    <span>Plak local</span><span class="crumb-sep">/</span><b x-text="crumbLabel"></b>
-                </div>
+                    <a href="#/">Plak local</a><span class="crumb-sep" aria-hidden="true">/</span>
+                    <template x-if="detailSite"><a href="#/websites">Websites</a></template>
+                    <span class="crumb-sep" aria-hidden="true" x-show="detailSite">/</span>
+                    <b x-text="crumbLabel" aria-current="page"></b>
+                </nav>
                 <div class="top-actions">
-                    <button type="button" class="top-search" @click="openPalette()" aria-label="Search sites, services and actions">
+                    <button type="button" class="top-search" @click="openPalette()" aria-keyshortcuts="Control+k Meta+k">
                         <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 5 5"/></svg>
-                        <span>Search anything...</span><kbd>⌘K</kbd>
+                        <span>Search anything...</span><kbd>⌘ K</kbd>
                     </button>
-                    <button class="theme-btn" @click="toggleTheme()" :title="theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'" aria-label="Toggle theme">
+                    <button class="top-icon help" type="button" @click="shortcutsOpen = true" title="Keyboard shortcuts" aria-label="Keyboard shortcuts"><span aria-hidden="true">?</span></button>
+                    <button class="theme-btn" @click="toggleTheme()" :title="theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'" :aria-label="theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'">
                         <svg class="icon-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 9.2A5.5 5.5 0 0 1 6.8 2.5a5.75 5.75 0 1 0 6.7 6.7Z"/></svg>
                         <svg class="icon-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.8M8 12.7v1.8M2.6 2.6l1.3 1.3M12.1 12.1l1.3 1.3M1.5 8h1.8M12.7 8h1.8M2.6 13.4l1.3-1.3M12.1 3.9l1.3-1.3"/></svg>
                     </button>
                     <div class="lang-wrap" data-lang-wrap>
-                        <button class="top-icon lang-btn" type="button" data-lang-toggle aria-haspopup="true" aria-expanded="false" title="Language" aria-label="Language">
+                        <button class="top-icon lang-btn" type="button" data-lang-toggle aria-expanded="false" aria-controls="languages" title="Language">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
-                            <span class="lang-code" data-lang-code>EN</span>
+                            <span class="lang-code" data-lang-code>EN</span><span class="sr">Language</span>
                         </button>
-                        <div class="lang-menu" data-lang-menu role="menu" aria-label="Language" hidden>
-                            <button class="lang-option" type="button" role="menuitemradio" data-lang-option="en"><span class="lang-check">✓</span>English<span class="lang-option-code">EN</span></button>
-                            <button class="lang-option" type="button" role="menuitemradio" data-lang-option="es"><span class="lang-check">✓</span>Español<span class="lang-option-code">ES</span></button>
-                            <button class="lang-option" type="button" role="menuitemradio" data-lang-option="pt"><span class="lang-check">✓</span>Português<span class="lang-option-code">PT</span></button>
-                            <button class="lang-option" type="button" role="menuitemradio" data-lang-option="fr"><span class="lang-check">✓</span>Français<span class="lang-option-code">FR</span></button>
+                        <div class="lang-menu" id="languages" data-lang-menu role="group" aria-label="Language" hidden>
+                            <button class="lang-option" type="button" lang="en" data-lang-option="en"><span class="lang-check" aria-hidden="true">✓</span>English<span class="lang-option-code">EN</span></button>
+                            <button class="lang-option" type="button" lang="es" data-lang-option="es"><span class="lang-check" aria-hidden="true">✓</span>Español<span class="lang-option-code">ES</span></button>
+                            <button class="lang-option" type="button" lang="pt" data-lang-option="pt"><span class="lang-check" aria-hidden="true">✓</span>Português<span class="lang-option-code">PT</span></button>
+                            <button class="lang-option" type="button" lang="fr" data-lang-option="fr"><span class="lang-check" aria-hidden="true">✓</span>Français<span class="lang-option-code">FR</span></button>
                         </div>
                     </div>
-                    <button class="top-icon" type="button" @click="shortcutsOpen = true" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
                     <span class="top-avatar" title="Local environment">L</span>
                 </div>
             </header>
-            <main class="main">
-                <div class="page-head" x-show="view === 'overview'">
+            <main class="main" id="main" :class="{ overview: view === 'overview' }" tabindex="-1">
+                <div class="page-head" x-show="view === 'overview' || view === 'websites'">
                     <div>
-                        <h1>Local overview</h1>
-                        <p>Your local WordPress and HTML sites, running on this machine.</p>
+                        <h1 tabindex="-1" x-text="view === 'overview' ? 'Local overview' : 'Websites'"></h1>
+                        <p x-text="view === 'overview' ? 'Your sites and services on this machine.' : 'All local WordPress and static sites.'"></p>
                     </div>
-                    <button class="pill primary" type="button" @click="toggleAdd()" x-text="adding ? 'Cancel' : '+ Add site'"></button>
-                </div>
-                <div class="page-head" x-show="view === 'websites'" x-cloak>
-                    <div>
-                        <h1>Websites</h1>
-                        <p>All local WordPress and static sites.</p>
+                    <div class="head-actions">
+                        <button class="btn outline" type="button" @click="openImport()"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg>Import</button>
+                        <button class="btn primary" type="button" @click="startAddSite(false)">Add site <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
                     </div>
-                    <button class="pill primary" type="button" @click="toggleAdd()" x-text="adding ? 'Cancel' : '+ Add site'"></button>
                 </div>
                 <div class="page-head" x-show="view === 'editor'" x-cloak>
                     <div>
-                        <h1>Editor</h1>
+                        <h1 tabindex="-1">Editor</h1>
                         <p>Choose a static site to edit. WordPress sites use the HTML Editor plugin in wp-admin.</p>
                     </div>
-                    <button class="pill primary" type="button" @click="newStaticSite()">+ New static site</button>
+                    <button class="btn primary" type="button" @click="newStaticSite()">+ New static site</button>
                 </div>
                 <div class="page-head" x-show="view === 'services'" x-cloak>
                     <div>
-                        <h1>Services</h1>
+                        <h1 tabindex="-1">Services</h1>
                         <p>The local stack running on this machine.</p>
                     </div>
-                    <button class="pill" type="button" @click="loadServices()" :disabled="servicesLoading" x-text="servicesLoading ? 'refreshing…' : 'refresh'"></button>
+                    <button class="btn outline" type="button" @click="loadServices()" :disabled="servicesLoading"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span x-text="servicesLoading ? 'refreshing…' : 'Refresh'"></span></button>
                 </div>
                 <div class="stats" x-show="view === 'overview'">
-                    <div class="stat">
-                        <div class="stat-top">Local sites <span>▦</span></div>
-                        <div class="stat-n" x-text="pad2(sites.length)"></div>
-                        <div class="stat-cap"><span x-text="wpCount"></span> WordPress · <span x-text="staticCount"></span> <span x-text="staticLabel"></span></div>
-                    </div>
-                    <div class="stat">
-                        <div class="stat-top">Services <span>◫</span></div>
-                        <div class="stat-n" x-text="servicesData ? runningServices + '/3' : '—'"></div>
-                        <div class="stat-cap" x-text="servicesSummary"></div>
-                    </div>
-                    <div class="stat">
-                        <div class="stat-top">Disk <span>▤</span></div>
-                        <div class="stat-n" x-text="formatSize(totalBytes)"></div>
-                        <div class="stat-cap">Across local sites</div>
-                    </div>
-                </div>
-                <section class="card" id="sites" x-show="view === 'overview' || view === 'websites'" x-cloak>
-            <header class="card-head">
-                <h2 class="card-title">Websites</h2>
-                <div class="card-actions">
-                    <button class="pill" @click="cycleSort()" :title="'Sort by — click to cycle'" x-text="'sort: ' + sort"></button>
-                    <a class="pill" href="https://db.plak.localhost<?= $__plak_site_port_suffix ?>" target="_blank" rel="noopener" title="Open Adminer">
-                        <svg class="pill-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="8" cy="3.5" rx="5" ry="1.5"/><path d="M3 3.5v9c0 .83 2.24 1.5 5 1.5s5-.67 5-1.5v-9"/><path d="M3 8c0 .83 2.24 1.5 5 1.5s5-.67 5-1.5"/></svg>
-                        db
-                    </a>
-                    <a class="pill" href="https://mail.plak.localhost<?= $__plak_site_port_suffix ?>" target="_blank" rel="noopener" title="Open Mailpit">
-                        <svg class="pill-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="12" height="9" rx="1.5"/><path d="M2.5 5 8 9l5.5-4"/></svg>
-                        mail
-                    </a>
-                    <button class="pill" @click="openMail('all')" title="Read captured mail in the dashboard">inbox</button>
-                    <button class="pill" @click="openImport()" title="Create a site from a backup archive">import</button>
-                </div>
-            </header>
-
-            <template x-for="alert in alerts" :key="alert.id">
-                <div class="new-site-alert" x-transition.opacity>
-                    <span class="new-site-alert-icon" aria-hidden="true">
-                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.2l3 3 7-7"/></svg>
-                    </span>
-                    <div class="new-site-alert-text">
-                        <strong x-text="alert.name + '.localhost'"></strong> is ready.
-                    </div>
-                    <template x-if="!alert.isStatic">
-                        <button class="pill primary" :disabled="alert.isLoggingIn" @click="loginToNewSite(alert)" x-text="alert.isLoggingIn ? 'opening…' : 'log in to admin'"></button>
-                    </template>
-                    <template x-if="alert.isStatic">
-                        <a class="pill primary" :href="'https://' + alert.name + '.localhost' + PORT_SUFFIX" target="_blank" rel="noopener" @click="dismissAlert(alert.id)">open site</a>
-                    </template>
-                    <button class="new-site-alert-close" @click="dismissAlert(alert.id)" aria-label="Dismiss" title="Dismiss">×</button>
-                </div>
-            </template>
-
-            <div class="filter-row">
-                <span class="filter-chip" x-show="typeFilter" x-transition.opacity aria-label="Active type filter" style="display: none;">
-                    <span x-text="typeFilterLabel"></span>
-                    <button type="button" class="filter-chip-x" @click="typeFilter = null; $refs.filterInput.focus()" aria-label="Remove type filter" title="Remove">×</button>
-                </span>
-                <input
-                    class="filter-input"
-                    type="text"
-                    x-model="filter"
-                    x-ref="filterInput"
-                    placeholder="filter sites by name or type…"
-                    spellcheck="false"
-                    autocomplete="off"
-                    autocapitalize="off"
-                    autocorrect="off"
-                    @keydown.escape.prevent="filter = ''; $event.target.blur()"
-                    aria-label="Filter sites"
-                >
-                <button class="filter-clear" x-show="filter || typeFilter" @click="clearAllFilters(); $refs.filterInput.focus()" aria-label="Clear filter" title="Clear all (Esc)">×</button>
-            </div>
-
-            <div x-show="adding" x-transition.opacity class="add-row" :class="{ 'is-creating': newSite.isLoading }" style="display: none;">
-                <form @submit.prevent="addSite()">
-                    <input type="text" x-model="newSite.name" @input="newSite.name = newSite.name.toLowerCase().replace(/[^a-z0-9-]/g, '')" placeholder="site-name" required :disabled="newSite.isLoading" x-ref="newSiteInput">
-                    <label class="plain-toggle">
-                        <input type="checkbox" x-model="newSite.isStatic" :disabled="newSite.isLoading">
-                        static (no WordPress)
-                    </label>
-                    <label class="plain-toggle" x-show="!newSite.isStatic" x-cloak title="Install WP-MCP and register the site with wp-mcp-cli">
-                        <input type="checkbox" x-model="newSite.agent" :disabled="newSite.isLoading">
-                        agent-ready (MCP)
-                    </label>
-                    <button class="pill primary" type="submit" :disabled="!newSite.name || newSite.isLoading">
-                        <span class="btn-spinner" x-show="newSite.isLoading" aria-hidden="true" style="display: none;"></span>
-                        <span x-text="newSite.isLoading ? 'creating…' : 'create'"></span>
+                    <button class="stat" type="button" @click="setView('websites')">
+                        <span class="stat-top">Local sites <svg class="icon" aria-hidden="true"><use href="#i-web"/></svg></span>
+                        <span class="stat-n" x-text="pad2(sites.length)"></span>
+                        <span class="stat-cap"><span x-text="wpCount"></span> WordPress · <span x-text="staticCount"></span> <span x-text="staticLabel"></span></span>
                     </button>
-                </form>
-                <div x-show="newSite.error" role="alert" x-cloak>
-                    <p class="comp-error" x-text="newSite.error"></p>
-                    <details x-show="newSite.output">
-                        <summary>Creation error details</summary>
-                        <pre class="console-out" x-text="newSite.output"></pre>
-                    </details>
-                </div>
-            </div>
-
-            <div class="site-table-head" aria-hidden="true">
-                <span>Site</span>
-                <span>Type</span>
-                <span>Updated</span>
-                <span>Size</span>
-                <span class="right">Actions</span>
-            </div>
-            <ul class="site-list">
-                <template x-for="site in filteredSites" :key="site.name">
-                    <li class="site-row" @click="openSite(site)">
-                        <span class="site-cell">
-                            <a class="site-domain" :href="site.domain" target="_blank" rel="noopener" @click.stop x-html="highlightedDomain(site.domain, filter)"></a>
-                            <span class="site-path" x-text="site.display_path"></span>
-                        </span>
-                        <span class="site-type" :class="site.type === 'WordPress' ? 'wp' : 'static'" @click.stop="typeFilter = site.type" :title="'Filter to ' + (site.type === 'WordPress' ? 'WordPress' : 'static') + ' sites'" x-text="site.multisite_mode ? 'NETWORK' : (site.type === 'WordPress' ? 'WP' : 'STATIC')"></span>
-                        <span class="site-modified" x-text="formatRelative(site.modified_at)" :title="site.modified_at ? new Date(site.modified_at * 1000).toLocaleString(locale || undefined) : ''"></span>
-                        <span class="site-size" x-text="formatSize(site.size_bytes)"></span>
-                        <div class="site-actions">
-                            <template x-if="site.type === 'WordPress' && !site.agent_ready">
-                                <button class="site-action-btn" :class="{ loading: site.isPreparingAgent }" @click.stop="prepareAgent(site)" :disabled="site.isPreparingAgent" :title="'Make ' + site.name + ' agent-ready (MCP)'">
-                                    <span class="btn-label" x-text="site.isPreparingAgent ? 'preparing…' : 'agent'"></span>
-                                    <span class="btn-spinner" aria-hidden="true"></span>
-                                </button>
-                            </template>
-                            <template x-if="site.type === 'WordPress' && site.agent_ready">
-                                <span class="agent-badge" title="Agent-ready (WP-MCP)">agent ✓</span>
-                            </template>
-                            <template x-if="site.type === 'WordPress'">
-                                <button class="site-action-btn" :class="{ loading: site.isLoggingIn }" @click.stop="getLoginLink(site.name)" :disabled="site.isLoggingIn" :title="'One-time admin login for ' + site.name">
-                                    <span class="btn-label">login</span>
-                                    <span class="btn-spinner" aria-hidden="true"></span>
-                                </button>
-                            </template>
-                            <template x-if="site.type !== 'WordPress'">
-                                <a class="site-action-btn" :href="'/editor/?site=' + encodeURIComponent(site.name)" target="_blank" rel="noopener" @click.stop title="Edit HTML">edit</a>
-                            </template>
-                            <button class="site-action-btn" @click.stop="copyPath(site.full_path)" title="Copy site path to clipboard">path</button>
-                            <button class="site-action-btn danger" @click.stop="deleteSite(site.name)" :title="'Delete ' + site.name">delete</button>
-                        </div>
-                    </li>
-                </template>
-                <template x-if="isLoading">
-                    <li class="loading">Loading sites…</li>
-                </template>
-                <template x-if="!isLoading && sites.length === 0">
-                    <li class="empty">
-                        <div>No sites yet.</div>
-                        <div class="empty-hint">Click <em>+ add site</em>, or run <code>plak add myblog</code>.</div>
-                    </li>
-                </template>
-                <template x-if="!isLoading && sites.length > 0 && filteredSites.length === 0">
-                    <li class="empty">
-                        <div>No matches for <code x-text="filter"></code>.</div>
-                        <div class="empty-hint">Press Esc to clear.</div>
-                    </li>
-                </template>
-            </ul>
-
-            <footer class="card-foot" id="services">
-                <div class="services">
-                    <span class="dot" :class="'is-' + serviceStatus('caddy')" title="Caddy is serving this page — it's running">caddy</span>
-                    <button type="button" class="dot link" :class="'is-' + serviceStatus('mariadb')" @click="showDbModal = true" title="Database credentials">mariadb</button>
-                    <a class="dot link" :class="'is-' + serviceStatus('mailpit')" :href="mailpitUrl" target="_blank" rel="noopener" title="Open Mailpit">mailpit</a>
-                </div>
-                <div class="totals">
-                    <span x-text="siteCountLabel"></span>
-                    <span x-show="totalBytes > 0" x-text="'· ' + formatSize(totalBytes)"></span>
-                    <button type="button" class="refresh-btn" :class="{ spinning: isRefreshingSizes }" @click="refreshSizes()" :disabled="isRefreshingSizes" :title="isRefreshingSizes ? 'Refreshing…' : 'Refresh disk sizes'">↻</button>
-                </div>
-            </footer>
-        </section>
-
-            <section class="editor-view" x-show="view === 'editor'" x-cloak>
-                <div class="editor-toolbar">
-                    <label class="editor-search">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 5 5"/></svg>
-                        <input type="search" x-model="editorFilter" @input="editorSelected = 0" placeholder="Search static sites…" aria-label="Search static sites" autocomplete="off">
-                    </label>
-                    <select class="editor-select" x-model="editorSort" aria-label="Sort static sites">
-                        <option value="recent">Recent</option>
-                        <option value="name">Name</option>
-                    </select>
-                    <div class="editor-segment" role="group" aria-label="View mode">
-                        <button type="button" :class="{ active: editorMode === 'grid' }" @click="editorMode = 'grid'">Grid</button>
-                        <button type="button" :class="{ active: editorMode === 'list' }" @click="editorMode = 'list'">List</button>
+                    <button class="stat" type="button" @click="setView('services')">
+                        <span class="stat-top">Services <svg class="icon" aria-hidden="true"><use href="#i-server"/></svg></span>
+                        <span class="stat-n" x-text="servicesData ? runningServices + '/3' : '—'"></span>
+                        <span class="stat-cap" x-text="servicesSummary"></span>
+                    </button>
+                    <div class="stat">
+                        <span class="stat-top">Disk <svg class="icon" aria-hidden="true"><use href="#i-disk"/></svg></span>
+                        <span class="stat-n" x-text="formatSize(totalBytes)"></span>
+                        <span class="stat-cap">Across local sites</span>
                     </div>
                 </div>
-
-                <div class="editor-empty" x-show="staticLoading">
-                    <div class="empty-icon">…</div>
-                    <b>Loading static sites</b>
-                    <p>Reading the local site folders.</p>
-                </div>
-
-                <div class="editor-grid" :class="{ 'is-list': editorMode === 'list' }" x-show="!staticLoading && editorSites.length">
-                    <template x-for="site in editorSites" :key="site.name">
-                        <article class="editor-card" @click="openEditorSite(site)">
-                            <div class="editor-preview">
-                                <div class="editor-preview-page">
-                                    <div class="editor-preview-nav"><b x-text="site.name"></b><span>Preview</span></div>
-                                    <div class="editor-preview-hero" x-text="site.name + '.localhost'"></div>
-                                    <div class="editor-preview-lines"><span></span><span></span></div>
-                                    <div class="editor-preview-grid"><span></span><span></span><span></span></div>
-                                </div>
+                <section id="sites" x-show="view === 'overview' || view === 'websites'" x-cloak aria-label="Local sites">
+                    <template x-for="alert in alerts" :key="alert.id">
+                        <div class="new-site-alert" x-transition.opacity>
+                            <span class="new-site-alert-icon" aria-hidden="true">
+                                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.2l3 3 7-7"/></svg>
+                            </span>
+                            <div class="new-site-alert-text">
+                                <strong x-text="alert.name + '.localhost'"></strong> is ready.
                             </div>
-                            <div class="editor-card-body">
-                                <div class="editor-card-title"><b x-text="site.name + '.localhost'"></b><span class="site-type">STATIC</span></div>
-                                <div class="editor-card-meta"><span x-text="site.html_files + (site.html_files === 1 ? ' HTML file' : ' HTML files')"></span><span x-text="formatRelative(site.modified_at)"></span></div>
-                                <div class="editor-card-actions">
-                                    <button class="site-action-btn primary" type="button" @click.stop="openEditorSite(site)">open editor</button>
-                                    <a class="site-action-btn" :href="site.domain" target="_blank" rel="noopener" @click.stop>open site</a>
-                                </div>
-                            </div>
-                        </article>
-                    </template>
-                </div>
-
-                <div class="editor-empty" x-show="!staticLoading && !editorSites.length">
-                    <div class="empty-icon">&lt;/&gt;</div>
-                    <b x-text="staticSites.length ? 'No static sites match that search' : 'No static sites yet'"></b>
-                    <p x-text="staticSites.length ? 'Try another site name.' : 'Create a static site to edit its HTML files. WordPress sites use the HTML Editor plugin in wp-admin.'"></p>
-                    <button class="pill primary" type="button" x-show="!staticSites.length" @click="newStaticSite()">+ New static site</button>
-                </div>
-
-                <div class="editor-section-label" x-show="!staticLoading && editorSites.length">Recently edited</div>
-                <div class="editor-recent" x-show="!staticLoading && editorSites.length">
-                    <template x-for="site in recentStaticSites" :key="site.name">
-                        <div class="editor-recent-row">
-                            <div><b x-text="site.name + '.localhost'"></b><span x-text="site.display_path"></span></div>
-                            <span x-text="site.html_files + (site.html_files === 1 ? ' file' : ' files')"></span>
-                            <span x-text="formatRelative(site.modified_at)"></span>
-                            <button class="site-action-btn" type="button" @click="openEditorSite(site)">open editor</button>
-                        </div>
-                    </template>
-                </div>
-                <p class="editor-hint">WordPress sites are not listed here. Use the HTML Editor plugin in wp-admin; this picker only opens static sites.</p>
-            </section>
-
-            <section class="services-view" x-show="view === 'services'" x-cloak>
-                <div class="services-summary">
-                    <span class="svc-chip" :class="serviceStatusClass('caddy')"><i></i>Caddy</span>
-                    <span class="svc-chip" :class="serviceStatusClass('mariadb')"><i></i>MariaDB</span>
-                    <span class="svc-chip" :class="serviceStatusClass('mailpit')"><i></i>Mailpit</span>
-                    <span class="svc-summary-text" x-text="servicesSummary"></span>
-                </div>
-
-                <div class="services-grid">
-                    <article class="service-card">
-                        <header class="service-head">
-                            <span class="service-icon">C</span>
-                            <div><b>Caddy</b><span class="role">Web server · PHP</span></div>
-                            <span class="svc-status" :class="serviceStatusClass('caddy')" x-text="serviceStatusLabel('caddy')"></span>
-                        </header>
-                        <div class="service-rows">
-                            <div class="service-row"><span>Version</span><span x-text="serviceVersion('caddy')"></span></div>
-                            <div class="service-row"><span>Address</span><span x-text="serviceAddress('caddy')"></span></div>
-                        </div>
-                        <div class="service-actions">
-                            <button class="site-action-btn primary" type="button" @click="openService('caddy')">open dashboard</button>
-                            <button class="site-action-btn" type="button" @click="openServiceLogs('caddy')">logs</button>
-                        </div>
-                    </article>
-
-                    <article class="service-card">
-                        <header class="service-head">
-                            <span class="service-icon">DB</span>
-                            <div><b>MariaDB</b><span class="role">Database</span></div>
-                            <span class="svc-status" :class="serviceStatusClass('mariadb')" x-text="serviceStatusLabel('mariadb')"></span>
-                        </header>
-                        <div class="service-rows">
-                            <div class="service-row"><span>Version</span><span x-text="serviceVersion('mariadb')"></span></div>
-                            <div class="service-row"><span>Address</span><span x-text="serviceAddress('mariadb')"></span></div>
-                        </div>
-                        <div class="service-actions">
-                            <button class="site-action-btn primary" type="button" @click="openService('mariadb')">open Adminer</button>
-                            <button class="site-action-btn" type="button" @click="showDbModal = true">credentials</button>
-                            <button class="site-action-btn" type="button" @click="openServiceLogs('mariadb')">logs</button>
-                        </div>
-                    </article>
-
-                    <article class="service-card">
-                        <header class="service-head">
-                            <span class="service-icon">M</span>
-                            <div><b>Mailpit</b><span class="role">Mail catcher</span></div>
-                            <span class="svc-status" :class="serviceStatusClass('mailpit')" x-text="serviceStatusLabel('mailpit')"></span>
-                        </header>
-                        <div class="service-rows">
-                            <div class="service-row"><span>Version</span><span x-text="serviceVersion('mailpit')"></span></div>
-                            <div class="service-row"><span>Address</span><span x-text="serviceAddress('mailpit')"></span></div>
-                        </div>
-                        <div class="service-actions">
-                            <button class="site-action-btn primary" type="button" :disabled="serviceStatus('mailpit') === 'stopped'" @click="openService('mailpit')">open Mailpit</button>
-                            <button class="site-action-btn" type="button" @click="openMail('all')">inbox</button>
-                            <button class="site-action-btn" type="button" @click="openServiceLogs('mailpit')">logs</button>
-                        </div>
-                        <p class="service-hint" x-show="serviceStatus('mailpit') === 'stopped'">Mail is not being captured. Start the stack with <code>plak enable</code>.</p>
-                    </article>
-                </div>
-
-                <div class="services-stack">
-                    <div class="stack-item"><span>PHP</span><b x-text="servicesData && servicesData.php_version ? servicesData.php_version : '—'"></b></div>
-                    <div class="stack-item"><span>HTTPS</span><b x-text="serviceAddress('caddy')"></b></div>
-                    <div class="stack-item"><span>Data</span><b>~/Plak</b></div>
-                </div>
-                <p class="editor-hint">Access points, not only status dots. Adminer, Mailpit and the dashboard are one click away. Start/restart remains in the CLI (<code>plak enable</code> / <code>plak reload</code>); the web actions are read-only for now.</p>
-            </section>
-
-    <section class="card site-detail" id="site-detail" x-show="detailSite" x-cloak>
-        <template x-if="detailSite">
-            <div>
-                <div class="detail-head">
-                    <button type="button" class="site-action-btn" @click="closeSiteDetail()" title="Back to sites">← back</button>
-                    <h2 class="detail-title" x-text="detailSite.name"></h2>
-                    <span class="site-type" :class="detailSite.type === 'WordPress' ? 'wp' : 'static'"
-                        x-text="detailSite.type === 'WordPress' ? 'WP' : 'STATIC'"></span>
-                </div>
-                <dl class="detail-grid">
-                    <dt>URL</dt>
-                    <dd><a :href="detailSite.domain" target="_blank" rel="noopener" x-text="detailSite.domain"></a></dd>
-                    <dt>Path</dt>
-                    <dd><button type="button" class="site-action-btn" @click="copyPath(detailSite.full_path)" title="Copy path">copy</button>
-                        <code x-text="detailSite.full_path"></code></dd>
-                    <dt>Size</dt>
-                    <dd x-text="formatSize(detailSite.size_bytes)"></dd>
-                    <dt>Modified</dt>
-                    <dd x-text="detailSite.modified_at ? new Date(detailSite.modified_at * 1000).toLocaleString(locale || undefined) : '—'"></dd>
-                    <template x-if="detailSite.type === 'WordPress'">
-                        <template x-if="detailInfo">
-                            <template>
-                                <dt>WordPress</dt>
-                                <dd x-text="detailInfo.wp_version || '—'"></dd>
-                                <dt>Plugins</dt>
-                                <dd x-text="detailInfo.plugins !== null ? detailInfo.plugins + ' installed' : '—'"></dd>
+                            <template x-if="!alert.isStatic">
+                                <button class="pill primary" :disabled="alert.isLoggingIn" @click="loginToNewSite(alert)" x-text="alert.isLoggingIn ? 'opening…' : 'log in to admin'"></button>
                             </template>
-                        </template>
-                    </template>
-                </dl>
-                <template x-if="detailInfo && detailInfo.network">
-                    <section>
-                        <h3 x-text="'Multisite · ' + detailInfo.network.mode"></h3>
-                        <template x-for="subsite in detailInfo.network.sites" :key="subsite.id">
-                            <p><span x-text="'#' + subsite.id + ' '"></span><a :href="subsite.url" target="_blank" rel="noopener" x-text="subsite.url"></a>
-                                <code x-text="'plak login ' + detailSite.name + ' --subsite ' + subsite.id"></code></p>
-                        </template>
-                    </section>
-                </template>
-                <div class="detail-actions">
-                    <a class="site-action-btn" :href="detailSite.domain" target="_blank" rel="noopener">open site</a>
-                    <template x-if="detailSite.type === 'WordPress'">
-                        <button class="site-action-btn" @click="getLoginLink(detailSite.name)">login</button>
-                    </template>
-                    <a class="site-action-btn" :href="adminerUrl" target="_blank" rel="noopener">database</a>
-                    <a class="site-action-btn" :href="mailpitUrl" target="_blank" rel="noopener">mail</a>
-                    <button class="site-action-btn" @click="openMail('site', detailSite.name)">inbox</button>
-                    <template x-if="detailSite.type === 'WordPress'">
-                        <button class="site-action-btn" :class="{ loading: detailLoading }" @click="loadSiteInfo(detailSite.name)" :disabled="detailLoading">
-                            <span class="btn-label" x-text="detailLoading ? 'loading…' : 'refresh info'"></span>
-                        </button>
-                    </template>
-                </div>
-
-                <template x-if="detailSite.type === 'WordPress'">
-                    <div class="components">
-                        <div class="components-head">
-                            <div class="components-tabs">
-                                <button type="button" class="comp-tab" :class="{ active: compTab === 'plugins' }" @click="setCompTab('plugins')">plugins</button>
-                                <button type="button" class="comp-tab" :class="{ active: compTab === 'themes' }" @click="setCompTab('themes')">themes</button>
-                            </div>
-                            <button type="button" class="site-action-btn" :class="{ loading: compLoading }" @click="loadComponents(detailSite.name, { check: true })" :disabled="compLoading" title="Ask WordPress.org for available updates">
-                                <span class="btn-label" x-text="compLoading ? 'checking…' : 'check updates'"></span>
-                            </button>
-                        </div>
-
-                        <p class="comp-hint" x-show="compChecked" x-cloak>Update check run against WordPress.org.</p>
-                        <p class="comp-error" x-show="compError" x-text="compError" x-cloak></p>
-                        <p class="comp-loading" x-show="compLoading" x-cloak>Reading <span x-text="compTab"></span>…</p>
-
-                        <ul class="comp-list" x-show="!compLoading && !compError" x-cloak>
-                            <template x-for="item in compItems" :key="item.name">
-                                <li class="comp-row">
-                                    <div class="comp-main">
-                                        <span class="comp-title" x-text="item.title || item.name"></span>
-                                        <span class="comp-slug" x-text="item.name"></span>
-                                        <span class="comp-badge" :class="compStatusClass(item)" x-text="item.status"></span>
-                                        <span class="comp-badge update" x-show="updateAvailable(item)" x-cloak
-                                            x-text="'→ ' + (item.update_version || 'update')"></span>
-                                    </div>
-                                    <span class="comp-version" x-text="item.version || '—'"></span>
-                                    <div class="comp-actions">
-                                        <template x-if="compTab === 'plugins' && item.status !== 'must-use'">
-                                            <button type="button" class="site-action-btn" :disabled="compBusy[item.name] || item.status === 'active'"
-                                                @click="componentOp('plugins', item, 'activate')"
-                                                :title="item.status === 'active' ? 'Already active' : 'Activate ' + item.name">activate</button>
-                                        </template>
-                                        <template x-if="compTab === 'plugins' && item.status !== 'must-use'">
-                                            <button type="button" class="site-action-btn" :disabled="compBusy[item.name] || item.status !== 'active'"
-                                                @click="componentOp('plugins', item, 'deactivate')"
-                                                :title="item.status !== 'active' ? 'Not active' : 'Deactivate ' + item.name">deactivate</button>
-                                        </template>
-                                        <span class="comp-badge mu" x-show="item.status === 'must-use'" x-cloak>must-use · cannot deactivate</span>
-                                        <template x-if="compTab === 'themes' && item.status !== 'active'">
-                                            <button type="button" class="site-action-btn" :disabled="compBusy[item.name]"
-                                                @click="componentOp('themes', item, 'activate')">activate</button>
-                                        </template>
-                                        <span class="comp-badge mu" x-show="compTab === 'themes' && item.status === 'active'" x-cloak>active theme · cannot delete</span>
-                                        <template x-if="item.update === 'available' || item.update === '1'">
-                                            <button type="button" class="site-action-btn" :disabled="compBusy[item.name]"
-                                                @click="componentOp(compTab, item, 'update')">update</button>
-                                        </template>
-                                        <button type="button" class="site-action-btn danger" :disabled="compBusy[item.name] || canDelete(item) !== true"
-                                            @click="componentDelete(compTab, item)"
-                                            :title="deleteTitle(compTab, item)"
-                                            x-text="compArm === item.name ? 'confirm delete?' : 'delete'"></button>
-                                    </div>
-                                </li>
+                            <template x-if="alert.isStatic">
+                                <a class="pill primary" :href="'https://' + alert.name + '.localhost' + PORT_SUFFIX" target="_blank" rel="noopener" @click="dismissAlert(alert.id)">open site</a>
                             </template>
-                            <li class="empty" x-show="compItems.length === 0" x-cloak>No <span x-text="compTab"></span>.</li>
-                        </ul>
+                            <button class="new-site-alert-close" @click="dismissAlert(alert.id)" aria-label="Dismiss" title="Dismiss">×</button>
+                        </div>
+                    </template>
+
+                    <div class="section-head" x-show="view === 'overview'">
+                        <h2 x-text="showRecent ? 'Recent sites' : 'Websites'"></h2>
+                        <a class="link" href="#/websites">View all sites <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></a>
                     </div>
-                </template>
-
-                <template x-if="detailSite.type === 'WordPress'">
-                    <div class="components tools">
-                        <div class="components-head">
-                            <div class="components-tabs">
-                                <button type="button" class="comp-tab" :class="{ active: toolTab === 'users' }" @click="setToolTab('users')">users</button>
-                                <button type="button" class="comp-tab" :class="{ active: toolTab === 'cron' }" @click="setToolTab('cron')">cron</button>
-                                <button type="button" class="comp-tab" :class="{ active: toolTab === 'console' }" @click="setToolTab('console')">console</button>
-                            </div>
-                            <button type="button" class="site-action-btn" x-show="toolTab !== 'console'" :class="{ loading: toolLoading }" @click="loadTool(detailSite.name)" :disabled="toolLoading">
-                                <span class="btn-label" x-text="toolLoading ? 'loading…' : 'refresh'"></span>
-                            </button>
+                    <div class="toolbar">
+                        <div class="filters">
+                            <label class="finder">
+                                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                                <input type="search" x-model="filter" x-ref="filterInput" placeholder="Filter local sites…" aria-label="Filter local sites" :class="{ 'has-value': filter }" spellcheck="false" autocomplete="off" @keydown.escape.prevent="clearAllFilters()">
+                            </label>
+                            <select id="siteKind" x-model="typeFilter" :class="{ 'has-value': typeFilter }" aria-label="Filter by application">
+                                <option value="">All applications</option>
+                                <option value="WordPress">WordPress</option>
+                                <option value="Multisite">Multisite</option>
+                                <option value="Static">Static</option>
+                            </select>
+                            <button class="link clear" type="button" x-show="filter || typeFilter" @click="clearAllFilters(); $refs.filterInput.focus()">Clear filters</button>
                         </div>
-
-                        <p class="comp-error" x-show="toolError" x-text="toolError" x-cloak></p>
-                        <p class="comp-loading" x-show="toolLoading && toolTab !== 'console'" x-cloak>Reading <span x-text="toolTab"></span>…</p>
-
-                        <ul class="comp-list" x-show="toolTab === 'users' && !toolLoading && !toolError" x-cloak>
-                            <template x-for="u in toolItems" :key="u.ID">
-                                <li class="comp-row">
-                                    <div class="comp-main">
-                                        <span class="comp-title" x-text="u.display_name || u.user_login"></span>
-                                        <span class="comp-slug" x-text="u.user_login"></span>
-                                        <span class="comp-badge active" x-text="u.roles || '—'"></span>
-                                        <span class="comp-version" x-text="u.user_email"></span>
-                                    </div>
-                                    <span class="comp-version" x-text="'#' + u.ID"></span>
-                                    <div class="comp-actions">
-                                        <button type="button" class="site-action-btn" :disabled="toolBusy[u.user_login]" @click="userLogin(u)" :title="'One-time login for ' + u.user_login">login</button>
-                                    </div>
-                                </li>
-                            </template>
-                            <li class="empty" x-show="toolItems.length === 0" x-cloak>No users.</li>
-                        </ul>
-
-                        <ul class="comp-list" x-show="toolTab === 'cron' && !toolLoading && !toolError" x-cloak>
-                            <li class="comp-row" x-show="toolItems.length > 0">
-                                <div class="comp-main"><span class="comp-title">All due events</span></div>
-                                <span class="comp-version"></span>
-                                <div class="comp-actions">
-                                    <button type="button" class="site-action-btn" :disabled="toolBusy['--due-now']" @click="runCron('--due-now')">run due now</button>
-                                </div>
-                            </li>
-                            <template x-for="e in toolItems" :key="e.hook + '|' + e.next_run_gmt">
-                                <li class="comp-row">
-                                    <div class="comp-main">
-                                        <span class="comp-title" x-text="e.hook"></span>
-                                        <span class="comp-badge" x-text="e.recurrence || 'one-off'"></span>
-                                    </div>
-                                    <span class="comp-version" x-text="e.next_run_gmt"></span>
-                                    <div class="comp-actions">
-                                        <button type="button" class="site-action-btn" :disabled="toolBusy[e.hook]" @click="runCron(e.hook)">run</button>
-                                    </div>
-                                </li>
-                            </template>
-                            <li class="empty" x-show="toolItems.length === 0" x-cloak>No scheduled events.</li>
-                        </ul>
-
-                        <div class="console" x-show="toolTab === 'console'" x-cloak>
-                            <p class="comp-hint">Runs WP-CLI inside this site. Arguments are passed to WP-CLI, not to a shell.</p>
-                            <form class="console-form" @submit.prevent="runConsole()">
-                                <input type="text" class="filter-input console-input" x-model="consoleInput"
-                                    placeholder="plugin list --format=table" spellcheck="false" autocomplete="off"
-                                    autocapitalize="off" autocorrect="off" :disabled="toolLoading"
-                                    aria-label="WP-CLI command">
-                                <button class="pill primary" type="submit" :disabled="toolLoading || !consoleInput.trim()">
-                                    <span class="btn-spinner" x-show="toolLoading" aria-hidden="true" style="display: none;"></span>
-                                    <span x-text="toolLoading ? 'running…' : 'run'"></span>
-                                </button>
-                            </form>
-                            <p class="comp-hint" x-show="consoleResult" x-cloak>
-                                exit <span x-text="consoleResult && consoleResult.exit_code"></span> ·
-                                <span x-text="consoleResult && consoleResult.duration_ms"></span> ms
-                            </p>
-                            <pre class="console-out" x-show="consoleResult" x-text="consoleOutput" x-cloak></pre>
-                            <div class="console-history" x-show="consoleHistory.length" x-cloak>
-                                <template x-for="(h, i) in consoleHistory" :key="i">
-                                    <button type="button" class="console-hist-btn" @click="consoleInput = h" x-text="h"></button>
-                                </template>
-                            </div>
-                        </div>
-                    </div>
-                </template>
-
-                <div class="components diag">
-                    <div class="components-head">
-                        <div class="components-tabs">
-                            <button type="button" class="comp-tab" :class="{ active: diagTab === 'logs' }" @click="setDiagTab('logs')">logs</button>
-                            <button type="button" class="comp-tab" :class="{ active: diagTab === 'traffic' }" @click="setDiagTab('traffic')">traffic</button>
-                        </div>
-                        <button type="button" class="site-action-btn" :class="{ loading: diagLoading }" @click="reloadDiag()" :disabled="diagLoading">
-                            <span class="btn-label" x-text="diagLoading ? 'loading…' : 'refresh'"></span>
-                        </button>
-                    </div>
-
-                    <template x-if="diagTab === 'logs'">
-                        <div>
-                            <div class="log-controls">
-                                <div class="components-tabs">
-                                    <button type="button" class="comp-tab" :class="{ active: logSource === 'php' }" :disabled="logAvailable.php === false" @click="setLogSource('php')">php errors</button>
-                                    <button type="button" class="comp-tab" :class="{ active: logSource === 'debug' }" :disabled="logAvailable.debug === false" @click="setLogSource('debug')">debug.log</button>
-                                    <button type="button" class="comp-tab" :class="{ active: logSource === 'access' }" :disabled="logAvailable.access === false" @click="setLogSource('access')">access</button>
-                                </div>
-                                <select class="log-select" x-model="logLevel" @change="loadLogs(detailSite.name)" aria-label="Minimum level">
-                                    <option value="all">all levels</option>
-                                    <option value="warning">warning+</option>
-                                    <option value="fatal error">fatal only</option>
+                        <div class="inline toolbar-end">
+                            <label class="sort">
+                                <svg class="icon" aria-hidden="true"><use href="#i-sort"/></svg>
+                                <select :value="sortKey" @change="sort = $event.target.value" aria-label="Sort sites">
+                                    <option value="name">Name</option>
+                                    <option value="modified">Most recent</option>
+                                    <option value="size">Largest first</option>
                                 </select>
-                                <input type="text" class="filter-input log-search" x-model="logQuery" @input.debounce.400ms="loadLogs(detailSite.name)" placeholder="filter…" spellcheck="false" autocomplete="off">
-                            </div>
-                            <p class="comp-error" x-show="logError" x-text="logError" x-cloak></p>
-                            <p class="comp-loading" x-show="logLoading" x-cloak>Reading logs…</p>
-                            <ul class="log-list" x-show="!logLoading" x-cloak>
-                                <template x-for="(entry, i) in logItems" :key="i">
-                                    <li class="log-entry" :class="levelClass(entry)">
-                                        <div class="log-line">
-                                            <span class="log-level" x-text="entry.level"></span>
-                                            <span class="log-time" x-text="entry.time"></span>
-                                            <span class="log-count" x-show="entry.count > 1" x-cloak x-text="'×' + entry.count"></span>
-                                            <span class="log-msg" x-text="logEntryText(entry)"></span>
-                                        </div>
-                                        <template x-if="entry.trace && entry.trace.length">
-                                            <details class="log-trace"><summary>trace</summary><pre x-text="entry.trace.join('\n')"></pre></details>
-                                        </template>
-                                    </li>
+                            </label>
+                            <button class="btn small" type="button" x-show="view === 'overview'" @click="openMail('all')"><svg class="icon" aria-hidden="true"><use href="#i-mail"/></svg>Inbox</button>
+                            <button class="btn small" type="button" x-show="view === 'websites'" @click="shortcutsOpen = true"><svg class="icon" aria-hidden="true"><use href="#i-keyboard"/></svg>Shortcuts</button>
+                        </div>
+                    </div>
+                    <div class="table-wrap" x-show="filteredSites.length">
+                        <table class="site-table" aria-label="Local sites">
+                            <thead class="site-table-head">
+                                <tr><th scope="col">Website</th><th scope="col">Application</th><th scope="col">Modified</th><th scope="col">Size</th><th scope="col"><span class="sr">Actions</span></th></tr>
+                            </thead>
+                            <tbody>
+                                <template x-for="site in filteredSites" :key="site.name">
+                                    <tr class="site-row" @click="if (!$event.target.closest('a,button,.row-menu')) openSite(site)" @keydown.up="moveRow($event, -1)" @keydown.down="moveRow($event, 1)">
+                                        <td class="site-cell">
+                                            <a class="host" :href="site.domain" target="_blank" rel="noopener">
+                                                <span class="site-domain" x-html="highlightedDomain(site.domain, filter)"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
+                                            </a>
+                                            <div class="file-path">
+                                                <span class="site-path" x-text="site.display_path" :title="site.display_path"></span>
+                                                <button class="copy" type="button" @click="copyPath(site.full_path)" :aria-label="siteLabel('Copy path', site)" title="Copy path"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
+                                            </div>
+                                        </td>
+                                        <td class="app-cell">
+                                            <div class="inline">
+                                                <button class="token" type="button" :class="{ wp: site.type === 'WordPress' }" @click="typeFilter = site.multisite_mode ? 'Multisite' : site.type; $refs.filterInput.focus()" title="Filter by application" x-text="site.multisite_mode ? 'Multisite' : site.type"></button>
+                                                <template x-if="site.agent_ready"><span class="mcp" title="Agent-ready (WP-MCP)"><i></i>MCP</span></template>
+                                            </div>
+                                        </td>
+                                        <td class="date-cell" x-text="formatRelative(site.modified_at)" :title="site.modified_at ? new Date(site.modified_at * 1000).toLocaleString(locale) : ''"></td>
+                                        <td class="size-cell" x-text="formatSize(site.size_bytes)"></td>
+                                        <td class="row-ctl">
+                                            <div class="inline">
+                                                <button class="row-link" type="button" x-show="site.type === 'WordPress'" @click="getLoginLink(site.name)" :disabled="site.isLoggingIn" :aria-label="siteLabel('Log in', site)" title="Open WordPress">
+                                                    <svg class="icon" aria-hidden="true"><use href="#i-login"/></svg>Log in
+                                                </button>
+                                                <a class="row-link" x-show="site.type !== 'WordPress'" :href="'/editor/?site=' + encodeURIComponent(site.name)" target="_blank" rel="noopener" :aria-label="siteLabel('Edit', site)" title="Edit HTML"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>Edit</a>
+                                                <div class="more-wrap" @click.outside="if (moreSite === site.name) moreSite = null" @focusout="if (moreSite === site.name && !$el.contains($event.relatedTarget)) moreSite = null" @keydown.escape.prevent="closeMore($el)">
+                                                    <button class="icon-btn" type="button" @click="toggleMore($el, site)" :aria-expanded="moreSite === site.name" :aria-label="siteLabel('More actions', site)" title="More actions"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
+                                                    <div class="row-menu" x-show="moreSite === site.name" @click.capture="closeMore($el.parentElement)">
+                                                        <button type="button" x-show="site.type === 'WordPress'" @click="getLoginLink(site.name)" :disabled="site.isLoggingIn"><svg class="icon" aria-hidden="true"><use href="#i-login"/></svg>Open WordPress</button>
+                                                        <a x-show="site.type !== 'WordPress'" :href="'/editor/?site=' + encodeURIComponent(site.name)" target="_blank" rel="noopener"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>Open editor</a>
+                                                        <a :href="site.domain" target="_blank" rel="noopener"><svg class="icon" aria-hidden="true"><use href="#i-out"/></svg>Visit website</a>
+                                                        <button type="button" x-show="site.type === 'WordPress' && !site.agent_ready" @click="prepareAgent(site)" :disabled="site.isPreparingAgent"><svg class="icon" aria-hidden="true"><use href="#i-bot"/></svg>Prepare for agents</button>
+                                                        <button type="button" @click="copyPath(site.full_path)"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>Copy path</button>
+                                                        <a :href="siteHash(site, 'mail')"><svg class="icon" aria-hidden="true"><use href="#i-mail"/></svg>Site inbox</a>
+                                                        <button class="danger" type="button" @click="deleteTarget = site"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>Delete site…</button>
+                                                    </div>
+                                                </div>
+                                                <a class="btn small manage" :href="siteHash(site)" :aria-label="siteLabel('Manage', site)">Manage <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></a>
+                                            </div>
+                                        </td>
+                                    </tr>
                                 </template>
-                                <li class="empty" x-show="logItems.length === 0" x-cloak>No entries.</li>
-                            </ul>
-                            <p class="comp-hint" x-show="logTruncated" x-cloak>Showing the tail of a large log file.</p>
-                        </div>
-                    </template>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="empty" x-show="!sites.length && !isLoading">
+                        <h2>No sites yet.</h2>
+                        <button type="button" class="btn" @click="startAddSite(false)">Add site</button>
+                    </div>
+                    <div class="empty" x-show="!isLoading && sites.length && !filteredSites.length">
+                        <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                        <h2>No matches</h2><p>Try another name or application.</p>
+                        <button type="button" class="btn" @click="clearAllFilters(); $refs.filterInput.focus()">Clear filters</button>
+                    </div>
+                    <footer class="table-footer">
+                        <span role="status" x-text="isLoading ? 'Loading sites…' : siteCountLabel"></span>
+                        <button type="button" class="refresh" @click="refreshSizes()" :disabled="isRefreshingSizes" title="Refresh disk sizes">
+                            <span x-text="formatSize(totalBytes)"></span><span>in total</span><span class="sr">Refresh disk sizes</span><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+                        </button>
+                    </footer>
+                </section>
 
-                    <template x-if="diagTab === 'traffic'">
+                <section class="editor-view" x-show="view === 'editor'" x-cloak>
+                    <div class="editor-toolbar">
+                        <label class="editor-search finder">
+                            <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                            <input type="search" x-model="editorFilter" placeholder="Search static sites…" aria-label="Search static sites" autocomplete="off">
+                        </label>
+                        <select class="editor-select" x-model="editorSort" aria-label="Sort static sites">
+                            <option value="recent">Recent</option>
+                            <option value="name">Name</option>
+                        </select>
+                        <div class="editor-segment" role="group" aria-label="View mode">
+                            <button type="button" :class="{ active: editorMode === 'grid' }" :aria-pressed="editorMode === 'grid'" @click="editorMode = 'grid'">Grid</button>
+                            <button type="button" :class="{ active: editorMode === 'list' }" :aria-pressed="editorMode === 'list'" @click="editorMode = 'list'">List</button>
+                        </div>
+                    </div>
+
+                    <div class="editor-empty" x-show="staticLoading">
+                        <div class="empty-icon">…</div>
+                        <b>Loading static sites</b>
+                        <p>Reading the local site folders.</p>
+                    </div>
+
+                    <div class="editor-grid" :class="{ 'is-list': editorMode === 'list' }" x-show="!staticLoading && editorSites.length">
+                        <template x-for="site in editorSites" :key="site.name">
+                            <article class="editor-card" @click="openEditorSite(site)">
+                                <div class="editor-preview" aria-hidden="true">
+                                    <div class="editor-preview-page">
+                                        <div class="editor-preview-nav"><b x-text="site.name"></b><span>Preview</span></div>
+                                        <div class="editor-preview-hero" x-text="site.name + '.localhost'"></div>
+                                        <div class="editor-preview-lines"><span></span><span></span></div>
+                                        <div class="editor-preview-grid"><span></span><span></span><span></span></div>
+                                    </div>
+                                </div>
+                                <div class="editor-card-body">
+                                    <div class="editor-card-title"><b x-text="site.name + '.localhost'"></b><span class="site-type">STATIC</span></div>
+                                    <div class="editor-card-meta"><span x-text="site.html_files + (site.html_files === 1 ? ' HTML file' : ' HTML files')"></span><span x-text="formatRelative(site.modified_at)"></span></div>
+                                    <div class="editor-card-actions">
+                                        <button class="site-action-btn primary" type="button" @click.stop="openEditorSite(site)">open editor</button>
+                                        <a class="site-action-btn" :href="site.domain" target="_blank" rel="noopener" @click.stop>open site</a>
+                                    </div>
+                                </div>
+                            </article>
+                        </template>
+                    </div>
+
+                    <div class="editor-empty" x-show="!staticLoading && !editorSites.length">
+                        <div class="empty-icon">&lt;/&gt;</div>
+                        <b x-text="staticSites.length ? 'No static sites match that search' : 'No static sites yet'"></b>
+                        <p x-text="staticSites.length ? 'Try another site name.' : 'Create a static site to edit its HTML files. WordPress sites use the HTML Editor plugin in wp-admin.'"></p>
+                        <button class="pill primary" type="button" x-show="!staticSites.length" @click="newStaticSite()">+ New static site</button>
+                    </div>
+
+                    <div class="editor-section-label" x-show="!staticLoading && editorSites.length">Recently edited</div>
+                    <div class="editor-recent" x-show="!staticLoading && editorSites.length">
+                        <template x-for="site in recentStaticSites" :key="site.name">
+                            <div class="editor-recent-row">
+                                <div><b x-text="site.name + '.localhost'"></b><span x-text="site.display_path"></span></div>
+                                <span x-text="site.html_files + (site.html_files === 1 ? ' file' : ' files')"></span>
+                                <span x-text="formatRelative(site.modified_at)"></span>
+                                <button class="site-action-btn" type="button" @click="openEditorSite(site)">open editor</button>
+                            </div>
+                        </template>
+                    </div>
+                    <p class="editor-hint">WordPress sites are not listed here. Use the HTML Editor plugin in wp-admin; this picker only opens static sites.</p>
+                </section>
+
+                <section class="services-view" x-show="view === 'services'" x-cloak>
+                    <div class="service-grid">
+                        <template x-for="service in services" :key="service.key">
+                            <article class="box">
+                                <div class="box-head">
+                                    <h2 class="inline"><svg class="icon" aria-hidden="true"><use :href="'#i-' + service.icon"/></svg><span x-text="service.name"></span></h2>
+                                    <span class="status" :class="serviceStatus(service.key)" x-text="serviceStatusLabel(service.key)"></span>
+                                </div>
+                                <p x-text="service.description"></p>
+                                <dl class="access">
+                                    <div><dt>Version</dt><dd><code x-text="serviceVersion(service.key)"></code></dd></div>
+                                    <div><dt>Address</dt><dd><code x-text="serviceAddress(service.key)"></code>
+                                        <button class="copy" type="button" @click="copyLink(serviceAddress(service.key))" title="Copy address" aria-label="Copy address"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
+                                    </dd></div>
+                                </dl>
+                                <div class="quick">
+                                    <button type="button" @click="openService(service.key)" :disabled="serviceStatus(service.key) === 'stopped'"><span x-text="service.action"></span><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+                                    <button type="button" x-show="service.key === 'mariadb'" @click="showDbModal = true">Database credentials <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+                                    <button type="button" x-show="service.key === 'mailpit'" @click="openMail('all')">Inbox <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+                                    <button type="button" @click="openServiceLogs(service.key)">Logs <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+                                </div>
+                                <p x-show="service.key === 'mailpit' && serviceStatus('mailpit') === 'stopped'">Mail is not being captured. Start the stack with <code>plak enable</code>.</p>
+                            </article>
+                        </template>
+                    </div>
+                    <div class="summary">
+                        <div><span>PHP</span><b x-text="servicesData?.php_version || '—'"></b></div>
+                        <div><span>HTTPS</span><b x-text="serviceAddress('caddy')"></b></div>
+                        <div><span>Data directory</span><b>~/Plak</b></div>
+                    </div>
+                    <p class="note">Manage services from the terminal: <code>plak enable</code> / <code>plak reload</code>.</p>
+                </section>
+
+                <section class="site-detail" id="site-detail" x-cloak>
+                    <template x-if="detailSite">
                         <div>
-                            <div class="log-controls">
-                                <div class="components-tabs">
-                                    <template x-for="p in ['1h','24h','7d','all']" :key="p">
-                                        <button type="button" class="comp-tab" :class="{ active: trafficPeriod === p }" @click="setTrafficPeriod(p)" x-text="p === 'all' ? 'all time' : p"></button>
-                                    </template>
+                            <div class="page-head">
+                                <div>
+                                    <h1 tabindex="-1" x-text="crumbLabel"></h1>
+                                    <p><span x-text="isWP ? 'WordPress' : 'Static HTML'"></span> <span x-show="detailSite.multisite_mode">· <span>Multisite</span></span> · <span>Local environment</span></p>
+                                </div>
+                                <div class="head-actions">
+                                    <button class="btn soft" type="button" x-show="isWP" @click="getLoginLink(detailSite.name)" :disabled="detailSite.isLoggingIn"><svg class="icon" aria-hidden="true"><use href="#i-login"/></svg>Open WordPress</button>
+                                    <a class="btn soft" x-show="!isWP" :href="'/editor/?site=' + encodeURIComponent(detailSite.name)"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>Open editor</a>
+                                    <a class="btn outline" :href="detailSite.domain" target="_blank" rel="noopener">Visit website <svg class="icon" aria-hidden="true"><use href="#i-out"/></svg></a>
                                 </div>
                             </div>
-                            <p class="comp-error" x-show="trafficError" x-text="trafficError" x-cloak></p>
-                            <p class="comp-loading" x-show="trafficLoading" x-cloak>Aggregating…</p>
-                            <template x-if="traffic && !trafficLoading">
-                                <div class="traffic">
-                                    <div class="traffic-cards">
-                                        <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.requests"></span><span class="traffic-label">requests</span></div>
-                                        <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.errors"></span><span class="traffic-label">errors</span></div>
-                                        <div class="traffic-card"><span class="traffic-num" x-text="formatSize(traffic.summary.bytes)"></span><span class="traffic-label">bytes</span></div>
-                                        <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.avg_ms + ' ms'"></span><span class="traffic-label">avg</span></div>
-                                        <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.p95_ms + ' ms'"></span><span class="traffic-label">p95</span></div>
-                                        <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.max_ms + ' ms'"></span><span class="traffic-label">max</span></div>
+                            <div class="detail-layout">
+                                <nav class="subnav" aria-label="Site sections">
+                                    <template x-for="section in detailSections" :key="section.key">
+                                        <a :href="siteHash(detailSite, section.key)" x-text="section.label" :aria-current="section.key === detailTab ? 'page' : null"></a>
+                                    </template>
+                                </nav>
+                                <label class="sections-select">Site section
+                                    <select @change="window.location.hash = siteHash(detailSite, $event.target.value)">
+                                        <template x-for="section in detailSections" :key="section.key">
+                                            <option :value="section.key" :selected="detailTab === section.key" x-text="section.label"></option>
+                                        </template>
+                                    </select>
+                                </label>
+                                <div class="detail-content">
+                                    <div class="section-head">
+                                        <h2 tabindex="-1" id="section-title" x-text="sectionTitle"></h2>
+                                        <button class="link" x-show="detailTab === 'general' || detailTab === 'network'" @click="refreshDetail()" :disabled="detailLoading || staticLoading || snapLoading"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh info</button>
+                                        <a class="btn small" x-show="detailTab === 'mail'" :href="mailpitUrl" target="_blank" rel="noopener">Mailpit <svg class="icon" aria-hidden="true"><use href="#i-out"/></svg></a>
                                     </div>
-                                    <div class="traffic-classes">
-                                        <span class="comp-badge" x-text="'pages: ' + traffic.classes.pages"></span>
-                                        <span class="comp-badge" x-text="'assets: ' + traffic.classes.assets"></span>
-                                        <span class="comp-badge" x-text="'admin: ' + traffic.classes.admin"></span>
-                                        <span class="comp-badge" x-text="'ajax/rest: ' + traffic.classes.ajax_rest"></span>
-                                        <span class="comp-badge" x-text="'cron: ' + traffic.classes.cron"></span>
-                                        <span class="comp-badge" x-text="'other: ' + traffic.classes.other"></span>
+                                    <div x-show="detailTab === 'general'">
+                                        <div class="summary" :aria-busy="detailLoading || staticLoading">
+                                            <div><span x-text="isWP ? 'WordPress' : 'Application'"></span><b x-text="isWP ? (detailInfo?.wp_version || '—') : 'Static HTML'"></b></div>
+                                            <div><span x-text="isWP ? 'Plugins' : 'HTML files'"></span><b x-text="isWP ? (detailInfo?.plugins != null ? detailInfo.plugins + ' installed' : '—') : (staticSites.find(s => s.name === detailSite.name)?.html_files ?? '—')"></b></div>
+                                            <div><span>Size</span><b x-text="formatSize(detailSite.size_bytes)"></b></div>
+                                            <div><span>Modified</span><b x-text="formatRelative(detailSite.modified_at)" :title="detailSite.modified_at ? new Date(detailSite.modified_at * 1000).toLocaleString(locale) : ''"></b></div>
+                                        </div>
+                                        <div class="info-layout">
+                                            <div class="box-list">
+                                                <section class="box">
+                                                    <h3>Local access</h3>
+                                                    <dl class="access">
+                                                        <template x-for="item in siteAccess" :key="item.label">
+                                                            <div>
+                                                                <dt x-text="item.label"></dt>
+                                                                <dd><code x-text="item.display || item.value" :title="item.value"></code>
+                                                                    <button class="copy" type="button" @click="item.label === 'URL' ? copyLink(item.value) : copyPath(item.value)" :aria-label="item.copy" :title="item.copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
+                                                                </dd>
+                                                            </div>
+                                                        </template>
+                                                    </dl>
+                                                </section>
+                                                <section class="box" x-show="isWP">
+                                                    <div class="box-head"><h3>WordPress</h3><a class="link" :href="siteHash(detailSite, 'plugins')">View plugins <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></a></div>
+                                                    <div class="numbers">
+                                                        <div><span>Active plugins</span><b x-text="detailInfo?.active_plugins != null ? detailInfo.active_plugins + ' / ' + detailInfo.plugins : '—'"></b></div>
+                                                        <div><span>Themes</span><b x-text="detailInfo?.themes ?? '—'"></b></div>
+                                                        <div><span>Users</span><b x-text="detailInfo?.users ?? '—'"></b></div>
+                                                    </div>
+                                                    <div class="notice" x-show="detailSite.agent_ready"><svg class="icon" aria-hidden="true"><use href="#i-checkCircle"/></svg>Agent-ready (WP-MCP)</div>
+                                                    <button class="btn small" x-show="!detailSite.agent_ready" @click="prepareAgent(detailSite)" :disabled="detailSite.isPreparingAgent"><svg class="icon" aria-hidden="true"><use href="#i-bot"/></svg><span x-text="detailSite.isPreparingAgent ? 'preparing…' : 'Prepare for agents'"></span></button>
+                                                </section>
+                                                <section class="box">
+                                                    <div class="box-head"><h3>Latest backups</h3><a class="link" :href="siteHash(detailSite, 'backups')">View all <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></a></div>
+                                                    <p class="comp-error" x-show="snapError" x-text="snapError" role="alert"></p>
+                                                    <p x-show="!snapError && !snapshots.length" x-text="snapLoading ? 'Loading…' : 'No snapshots yet.'"></p>
+                                                    <template x-for="snap in snapshots.slice(0, 2)" :key="snap.id">
+                                                        <div class="list-line">
+                                                            <div><strong data-i18n-ignore x-text="snap.note || snap.id"></strong><small x-text="snap.created + ' · ' + formatSize((snap.files_bytes || 0) + (snap.db_bytes || 0))"></small></div>
+                                                            <button class="icon-btn" @click="downloadSnapshot(snap.id)" title="Download snapshot" :aria-label="t('Download snapshot') + ' ' + snap.id"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></button>
+                                                        </div>
+                                                    </template>
+                                                </section>
+                                            </div>
+                                            <div class="box-list">
+                                                <section class="box compact db-access" x-show="isWP">
+                                                    <div class="box-head"><h3>Database</h3><a class="btn small primary" :href="adminerUrl" target="_blank" rel="noopener" title="Open Adminer">Open</a></div>
+                                                    <div class="meta"><svg class="icon" aria-hidden="true"><use href="#i-db"/></svg>Adminer · MariaDB</div>
+                                                </section>
+                                                <section class="box compact">
+                                                    <h3>Quick actions</h3>
+                                                    <div class="quick">
+                                                        <button type="button" @click="isWP ? window.location.hash = siteHash(detailSite, 'console') : openEditorSite(detailSite)"><span x-text="isWP ? 'WP-CLI console' : 'Edit HTML'"></span><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+                                                        <template x-for="action in quickActions" :key="action.key">
+                                                            <button type="button" @click="window.location.hash = siteHash(detailSite, action.key)"><span x-text="action.label"></span><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+                                                        </template>
+                                                    </div>
+                                                </section>
+                                            </div>
+                                        </div>
                                     </div>
-                                    <p class="comp-hint" x-text="traffic.note"></p>
-                                    <div class="traffic-cols">
-                                        <div>
-                                            <h4 class="traffic-h">Top paths</h4>
-                                            <ul class="traffic-list">
-                                                <template x-for="p in traffic.top_paths" :key="p.path">
-                                                    <li><code x-text="p.path"></code><span x-text="p.count"></span></li>
+                                    <div class="box network-list" x-show="detailTab === 'network'">
+                                        <p x-show="detailLoading" role="status">Loading…</p>
+                                        <p x-show="!detailLoading" x-text="detailInfo?.network?.mode || detailSite.multisite_mode"></p>
+                                        <template x-for="subsite in detailInfo?.network?.sites || []" :key="subsite.id">
+                                            <div class="list-line"><div>
+                                                <span x-text="'#' + subsite.id + ' '"></span><a :href="subsite.url" target="_blank" rel="noopener" x-text="subsite.url"></a>
+                                                <code x-text="'plak login ' + detailSite.name + ' --subsite ' + subsite.id"></code>
+                                            </div></div>
+                                        </template>
+                                    </div>
+                                    <template x-if="detailTab === 'mail'">
+                                        <div class="box">
+                                            <div class="box-head">
+                                                <h3>Captured messages</h3>
+                                                <button class="btn small" @click="loadMail()" :disabled="mailLoading">Refresh</button>
+                                            </div>
+                                            <?php plak_site_mailbox(); ?>
+                                        </div>
+                                    </template>
+                                    <template x-if="isWP && (detailTab === 'plugins' || detailTab === 'themes')">
+                                        <div class="components">
+                                            <div class="components-head">
+                                                <button type="button" class="site-action-btn" @click="loadComponents(detailSite.name)" :disabled="compLoading">Refresh</button>
+                                                <button type="button" class="site-action-btn" :class="{ loading: compLoading }" @click="loadComponents(detailSite.name, { check: true })" :disabled="compLoading" title="Ask WordPress.org for available updates">
+                                                    <span class="btn-label" x-text="compLoading ? 'checking…' : 'check updates'"></span>
+                                                </button>
+                                            </div>
+
+                                            <p class="comp-hint" x-show="compChecked" x-cloak>Update check run against WordPress.org.</p>
+                                            <p class="comp-error" role="alert" x-show="compError" x-text="compError" x-cloak></p>
+                                            <p class="comp-loading" role="status" x-show="compLoading" x-cloak>Reading <span x-text="compTab"></span>…</p>
+
+                                            <ul class="comp-list" x-show="!compLoading && !compError" x-cloak>
+                                                <template x-for="item in compItems" :key="item.name">
+                                                    <li class="comp-row">
+                                                        <div class="comp-main">
+                                                            <span class="comp-title" x-text="item.title || item.name"></span>
+                                                            <span class="comp-slug" x-text="item.name"></span>
+                                                            <span class="comp-badge" :class="compStatusClass(item)" x-text="item.status"></span>
+                                                            <span class="comp-badge update" x-show="updateAvailable(item)" x-cloak
+                                                                x-text="'→ ' + (item.update_version || 'update')"></span>
+                                                        </div>
+                                                        <span class="comp-version" x-text="item.version || '—'"></span>
+                                                        <div class="comp-actions">
+                                                            <template x-if="compTab === 'plugins' && item.status === 'inactive'">
+                                                                <button type="button" class="site-action-btn" :disabled="compBusy[item.name] || item.status === 'active'"
+                                                                    @click="componentOp('plugins', item, 'activate')"
+                                                                    :title="item.status === 'active' ? 'Already active' : 'Activate ' + item.name">activate</button>
+                                                            </template>
+                                                            <template x-if="compTab === 'plugins' && item.status === 'active'">
+                                                                <button type="button" class="site-action-btn" :disabled="compBusy[item.name] || item.status !== 'active'"
+                                                                    @click="componentOp('plugins', item, 'deactivate')"
+                                                                    :title="item.status !== 'active' ? 'Not active' : 'Deactivate ' + item.name">deactivate</button>
+                                                            </template>
+                                                            <span class="comp-badge mu" x-show="item.status === 'must-use'" x-cloak>must-use · cannot deactivate</span>
+                                                            <template x-if="compTab === 'themes' && item.status !== 'active'">
+                                                                <button type="button" class="site-action-btn" :disabled="compBusy[item.name]"
+                                                                    @click="componentOp('themes', item, 'activate')">activate</button>
+                                                            </template>
+                                                            <span class="comp-badge mu" x-show="compTab === 'themes' && item.status === 'active'" x-cloak>active theme · cannot delete</span>
+                                                            <template x-if="item.update === 'available' || item.update === '1'">
+                                                                <button type="button" class="site-action-btn" :disabled="compBusy[item.name]"
+                                                                    @click="componentOp(compTab, item, 'update')">update</button>
+                                                            </template>
+                                                            <button type="button" class="site-action-btn danger" x-show="canDelete(item)" :disabled="compBusy[item.name] || canDelete(item) !== true"
+                                                                @click="componentDelete(compTab, item)" @blur="compArm = null"
+                                                                :title="deleteTitle(compTab, item)"
+                                                                x-text="compArm === item.name ? 'confirm delete?' : 'delete'"></button>
+                                                        </div>
+                                                    </li>
                                                 </template>
-                                                <li class="empty" x-show="!traffic.top_paths.length">No requests.</li>
+                                                <li class="empty" x-show="compItems.length === 0" x-cloak>No <span x-text="compTab"></span>.</li>
                                             </ul>
                                         </div>
-                                        <div>
-                                            <h4 class="traffic-h">Slowest</h4>
-                                            <ul class="traffic-list">
-                                                <template x-for="s in traffic.slow" :key="s.time + s.uri">
-                                                    <li><code x-text="s.uri"></code><span x-text="s.duration_ms + ' ms'"></span></li>
+                                    </template>
+
+                                    <template x-if="isWP && ['users', 'cron', 'console'].includes(detailTab)">
+                                        <div class="components tools">
+                                            <div class="components-head" x-show="toolTab !== 'console'">
+                                                <button type="button" class="site-action-btn" x-show="toolTab !== 'console'" :class="{ loading: toolLoading }" @click="loadTool(detailSite.name)" :disabled="toolLoading">
+                                                    <span class="btn-label" x-text="toolLoading ? 'loading…' : 'refresh'"></span>
+                                                </button>
+                                            </div>
+
+                                            <p class="comp-error" role="alert" x-show="toolError" x-text="toolError" x-cloak></p>
+                                            <p class="comp-loading" role="status" x-show="toolLoading && toolTab !== 'console'" x-cloak>Reading <span x-text="toolTab"></span>…</p>
+
+                                            <ul class="comp-list" x-show="toolTab === 'users' && !toolLoading && !toolError" x-cloak>
+                                                <template x-for="u in toolItems" :key="u.ID">
+                                                    <li class="comp-row">
+                                                        <div class="comp-main">
+                                                            <span class="comp-title" x-text="u.display_name || u.user_login"></span>
+                                                            <span class="comp-slug" x-text="u.user_login"></span>
+                                                            <span class="comp-badge active" x-text="u.roles || '—'"></span>
+                                                            <span class="comp-version" x-text="u.user_email"></span>
+                                                        </div>
+                                                        <span class="comp-version" x-text="'#' + u.ID"></span>
+                                                        <div class="comp-actions">
+                                                            <button type="button" class="site-action-btn" :disabled="toolBusy[u.user_login]" @click="userLogin(u)" :title="'One-time login for ' + u.user_login">login</button>
+                                                        </div>
+                                                    </li>
                                                 </template>
-                                                <li class="empty" x-show="!traffic.slow.length">No requests.</li>
+                                                <li class="empty" x-show="toolItems.length === 0" x-cloak>No users.</li>
                                             </ul>
+
+                                            <ul class="comp-list" x-show="toolTab === 'cron' && !toolLoading && !toolError" x-cloak>
+                                                <li class="comp-row" x-show="toolItems.length > 0">
+                                                    <div class="comp-main"><span class="comp-title">All due events</span></div>
+                                                    <span class="comp-version"></span>
+                                                    <div class="comp-actions">
+                                                        <button type="button" class="site-action-btn" :disabled="toolBusy['--due-now']" @click="runCron('--due-now')">run due now</button>
+                                                    </div>
+                                                </li>
+                                                <template x-for="e in toolItems" :key="e.hook + '|' + e.next_run_gmt">
+                                                    <li class="comp-row">
+                                                        <div class="comp-main">
+                                                            <span class="comp-title" x-text="e.hook"></span>
+                                                            <span class="comp-badge" x-text="e.recurrence || 'one-off'"></span>
+                                                        </div>
+                                                        <span class="comp-version" x-text="e.next_run_gmt"></span>
+                                                        <div class="comp-actions">
+                                                            <button type="button" class="site-action-btn" :disabled="toolBusy[e.hook]" @click="runCron(e.hook)">run</button>
+                                                        </div>
+                                                    </li>
+                                                </template>
+                                                <li class="empty" x-show="toolItems.length === 0" x-cloak>No scheduled events.</li>
+                                            </ul>
+
+                                            <div class="console" x-show="toolTab === 'console'" x-cloak>
+                                                <p class="comp-hint">Runs WP-CLI inside this site. Arguments are passed to WP-CLI, not to a shell.</p>
+                                                <form class="console-form" @submit.prevent="runConsole()">
+                                                    <input type="text" class="filter-input console-input" x-model="consoleInput"
+                                                        placeholder="plugin list --format=table" spellcheck="false" autocomplete="off"
+                                                        autocapitalize="off" autocorrect="off" :disabled="toolLoading"
+                                                        aria-label="WP-CLI command">
+                                                    <button class="pill primary" type="submit" :disabled="toolLoading || !consoleInput.trim()">
+                                                        <span class="btn-spinner" x-show="toolLoading" aria-hidden="true" style="display: none;"></span>
+                                                        <span x-text="toolLoading ? 'running…' : 'run'"></span>
+                                                    </button>
+                                                </form>
+                                                <p class="comp-hint" x-show="consoleResult" x-cloak>
+                                                    exit <span x-text="consoleResult && consoleResult.exit_code"></span> ·
+                                                    <span x-text="consoleResult && consoleResult.duration_ms"></span> ms
+                                                </p>
+                                                <pre class="console-out" tabindex="0" x-show="consoleResult" x-text="consoleOutput" x-cloak></pre>
+                                                <div class="console-history" x-show="consoleHistory.length" x-cloak>
+                                                    <template x-for="(h, i) in consoleHistory" :key="i">
+                                                        <button type="button" class="console-hist-btn" @click="consoleInput = h" x-text="h"></button>
+                                                    </template>
+                                                </div>
+                                            </div>
                                         </div>
+                                    </template>
+
+                                    <div class="components diag" x-show="detailTab === 'logs' || detailTab === 'traffic'">
+                                        <div class="components-head">
+                                            <button type="button" class="site-action-btn" :class="{ loading: diagLoading }" @click="reloadDiag()" :disabled="diagLoading">
+                                                <span class="btn-label" x-text="diagLoading ? 'loading…' : 'refresh'"></span>
+                                            </button>
+                                        </div>
+
+                                        <template x-if="diagTab === 'logs'">
+                                            <div>
+                                                <div class="log-controls">
+                                                    <div class="components-tabs">
+                                                        <button type="button" class="comp-tab" :class="{ active: logSource === 'php' }" :aria-pressed="logSource === 'php'" :disabled="logAvailable.php === false" @click="setLogSource('php')">php errors</button>
+                                                        <button type="button" class="comp-tab" :class="{ active: logSource === 'debug' }" :aria-pressed="logSource === 'debug'" :disabled="logAvailable.debug === false" @click="setLogSource('debug')">debug.log</button>
+                                                        <button type="button" class="comp-tab" :class="{ active: logSource === 'access' }" :aria-pressed="logSource === 'access'" :disabled="logAvailable.access === false" @click="setLogSource('access')">access</button>
+                                                    </div>
+                                                    <select class="log-select" x-model="logLevel" @change="loadLogs(detailSite.name)" aria-label="Minimum level">
+                                                        <option value="all">all levels</option>
+                                                        <option value="warning">warning+</option>
+                                                        <option value="fatal error">fatal only</option>
+                                                    </select>
+                                                    <input type="search" class="log-search" x-model="logQuery" @input.debounce.400ms="if (detailSite && detailTab === 'logs') loadLogs(detailSite.name)" placeholder="filter…" aria-label="Filter logs" spellcheck="false" autocomplete="off">
+                                                </div>
+                                                <p class="comp-error" x-show="logError" x-text="logError" x-cloak></p>
+                                                <p class="comp-loading" x-show="logLoading" x-cloak>Reading logs…</p>
+                                                <ul class="log-list" tabindex="0" aria-label="Logs" x-show="!logLoading" x-cloak>
+                                                    <template x-for="(entry, i) in logItems" :key="i">
+                                                        <li class="log-entry" :class="levelClass(entry)">
+                                                            <div class="log-line">
+                                                                <span class="log-level" x-text="entry.level"></span>
+                                                                <span class="log-time" x-text="entry.time"></span>
+                                                                <span class="log-count" x-show="entry.count > 1" x-cloak x-text="'×' + entry.count"></span>
+                                                                <span class="log-msg" x-text="logEntryText(entry)"></span>
+                                                            </div>
+                                                            <template x-if="entry.trace && entry.trace.length">
+                                                                <details class="log-trace"><summary>trace</summary><pre x-text="entry.trace.join('\n')"></pre></details>
+                                                            </template>
+                                                        </li>
+                                                    </template>
+                                                    <li class="empty" x-show="logItems.length === 0" x-cloak>No entries.</li>
+                                                </ul>
+                                                <p class="comp-hint" x-show="logTruncated" x-cloak>Showing the tail of a large log file.</p>
+                                            </div>
+                                        </template>
+
+                                        <template x-if="diagTab === 'traffic'">
+                                            <div>
+                                                <div class="log-controls">
+                                                    <div class="components-tabs">
+                                                        <template x-for="p in ['1h','24h','7d','all']" :key="p">
+                                                            <button type="button" class="comp-tab" :class="{ active: trafficPeriod === p }" :aria-pressed="trafficPeriod === p" @click="setTrafficPeriod(p)" x-text="p === 'all' ? 'all time' : p"></button>
+                                                        </template>
+                                                    </div>
+                                                </div>
+                                                <p class="comp-error" x-show="trafficError" x-text="trafficError" x-cloak></p>
+                                                <p class="comp-loading" x-show="trafficLoading" x-cloak>Aggregating…</p>
+                                                <template x-if="traffic && !trafficLoading">
+                                                    <div class="traffic">
+                                                        <div class="traffic-cards">
+                                                            <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.requests"></span><span class="traffic-label">requests</span></div>
+                                                            <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.errors"></span><span class="traffic-label">errors</span></div>
+                                                            <div class="traffic-card"><span class="traffic-num" x-text="formatSize(traffic.summary.bytes)"></span><span class="traffic-label">bytes</span></div>
+                                                            <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.avg_ms + ' ms'"></span><span class="traffic-label">avg</span></div>
+                                                            <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.p95_ms + ' ms'"></span><span class="traffic-label">p95</span></div>
+                                                            <div class="traffic-card"><span class="traffic-num" x-text="traffic.summary.max_ms + ' ms'"></span><span class="traffic-label">max</span></div>
+                                                        </div>
+                                                        <div class="traffic-classes">
+                                                            <span class="comp-badge" x-text="'pages: ' + traffic.classes.pages"></span>
+                                                            <span class="comp-badge" x-text="'assets: ' + traffic.classes.assets"></span>
+                                                            <span class="comp-badge" x-text="'admin: ' + traffic.classes.admin"></span>
+                                                            <span class="comp-badge" x-text="'ajax/rest: ' + traffic.classes.ajax_rest"></span>
+                                                            <span class="comp-badge" x-text="'cron: ' + traffic.classes.cron"></span>
+                                                            <span class="comp-badge" x-text="'other: ' + traffic.classes.other"></span>
+                                                        </div>
+                                                        <p class="comp-hint" x-text="traffic.note"></p>
+                                                        <div class="traffic-cols">
+                                                            <div>
+                                                                <h4 class="traffic-h">Top paths</h4>
+                                                                <ul class="traffic-list">
+                                                                    <template x-for="p in traffic.top_paths" :key="p.path">
+                                                                        <li><code x-text="p.path"></code><span x-text="p.count"></span></li>
+                                                                    </template>
+                                                                    <li class="empty" x-show="!traffic.top_paths.length">No requests.</li>
+                                                                </ul>
+                                                            </div>
+                                                            <div>
+                                                                <h4 class="traffic-h">Slowest</h4>
+                                                                <ul class="traffic-list">
+                                                                    <template x-for="s in traffic.slow" :key="s.time + s.uri">
+                                                                        <li><code x-text="s.uri"></code><span x-text="s.duration_ms + ' ms'"></span></li>
+                                                                    </template>
+                                                                    <li class="empty" x-show="!traffic.slow.length">No requests.</li>
+                                                                </ul>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                </template>
+                                            </div>
+                                        </template>
+                                    </div>
+
+                                    <div class="components backups" x-show="detailTab === 'backups'">
+                                        <div class="components-head">
+                                            <button type="button" class="site-action-btn" :class="{ loading: snapLoading }" @click="loadSnapshots(detailSite.name)" :disabled="snapLoading">
+                                                <span class="btn-label" x-text="snapLoading ? 'loading…' : 'refresh'"></span>
+                                            </button>
+                                        </div>
+                                        <form class="console-form" @submit.prevent="createSnapshot()">
+                                            <input type="text" class="console-input" x-model="snapNote" placeholder="snapshot note (optional)" aria-label="snapshot note (optional)" maxlength="200" :disabled="!!job">
+                                            <button class="pill primary" type="submit" :disabled="!!job" x-text="job ? 'working…' : 'create snapshot'"></button>
+                                        </form>
+                                        <p class="comp-error" x-show="snapError" x-text="snapError" x-cloak></p>
+                                        <ul class="comp-list" x-show="!snapLoading" x-cloak>
+                                            <template x-for="s in snapshots" :key="s.id">
+                                                <li class="comp-row">
+                                                    <div class="comp-main">
+                                                        <span class="comp-title" x-text="s.note || (locale && window.PlakI18n ? window.PlakI18n.t('(no note)') : '(no note)')"></span>
+                                                        <span class="comp-slug" x-text="s.id"></span>
+                                                        <span class="comp-badge" x-text="s.type"></span>
+                                                        <span class="comp-version" x-text="formatSize((s.files_bytes || 0) + (s.db_bytes || 0))"></span>
+                                                    </div>
+                                                    <span class="comp-version" x-text="s.created"></span>
+                                                    <div class="comp-actions">
+                                                        <button type="button" class="site-action-btn" @click="downloadSnapshot(s.id)" title="Download as a full backup">download</button>
+                                                        <button type="button" class="site-action-btn danger" :disabled="!!job" @click="restoreSnapshot(s)" @blur="snapArm = null" x-text="snapArm === s.id ? 'confirm restore?' : 'restore'"></button>
+                                                        <button type="button" class="site-action-btn danger" :disabled="!!job" @click="deleteSnapshot(s)" @blur="snapArmDel = null" x-text="snapArmDel === s.id ? 'confirm delete?' : 'delete'"></button>
+                                                    </div>
+                                                </li>
+                                            </template>
+                                            <li class="empty" x-show="snapshots.length === 0" x-cloak>No snapshots yet.</li>
+                                        </ul>
+                                        <div class="job-status" x-show="job" role="status" x-cloak>
+                                            <span class="btn-spinner" x-show="job && job.status === 'running'" aria-hidden="true"></span>
+                                            <span x-text="job ? (job.label + ' — ' + job.status) : ''"></span>
+                                        </div>
+                                        <pre class="console-out" x-show="job && job.log" x-text="job && job.log" x-cloak></pre>
+                                        <pre class="console-out" x-show="!job && jobLog" x-text="jobLog" x-cloak></pre>
                                     </div>
                                 </div>
-                            </template>
+                            </div>
                         </div>
                     </template>
-                </div>
-
-                <div class="components backups">
-                    <div class="components-head">
-                        <div class="components-tabs">
-                            <span class="comp-tab active" style="cursor:default">backups</span>
-                        </div>
-                        <button type="button" class="site-action-btn" :class="{ loading: snapLoading }" @click="loadSnapshots(detailSite.name)" :disabled="snapLoading">
-                            <span class="btn-label" x-text="snapLoading ? 'loading…' : 'refresh'"></span>
-                        </button>
-                    </div>
-                    <form class="console-form" @submit.prevent="createSnapshot()">
-                        <input type="text" class="filter-input console-input" x-model="snapNote" placeholder="snapshot note (optional)" maxlength="200" :disabled="!!job">
-                        <button class="pill primary" type="submit" :disabled="!!job" x-text="job ? 'working…' : 'create snapshot'"></button>
-                    </form>
-                    <p class="comp-error" x-show="snapError" x-text="snapError" x-cloak></p>
-                    <ul class="comp-list" x-show="!snapLoading" x-cloak>
-                        <template x-for="s in snapshots" :key="s.id">
-                            <li class="comp-row">
-                                <div class="comp-main">
-                                    <span class="comp-title" x-text="s.note || (locale && window.PlakI18n ? window.PlakI18n.t('(no note)') : '(no note)')"></span>
-                                    <span class="comp-slug" x-text="s.id"></span>
-                                    <span class="comp-badge" x-text="s.type"></span>
-                                    <span class="comp-version" x-text="formatSize((s.files_bytes || 0) + (s.db_bytes || 0))"></span>
-                                </div>
-                                <span class="comp-version" x-text="s.created"></span>
-                                <div class="comp-actions">
-                                    <button type="button" class="site-action-btn" @click="downloadSnapshot(s.id)" title="Download as a full backup">download</button>
-                                    <button type="button" class="site-action-btn danger" :disabled="!!job" @click="restoreSnapshot(s)" x-text="snapArm === s.id ? 'confirm restore?' : 'restore'"></button>
-                                    <button type="button" class="site-action-btn danger" :disabled="!!job" @click="deleteSnapshot(s)" x-text="snapArmDel === s.id ? 'confirm delete?' : 'delete'"></button>
-                                </div>
-                            </li>
-                        </template>
-                        <li class="empty" x-show="snapshots.length === 0" x-cloak>No snapshots yet.</li>
-                    </ul>
-                    <div class="job-status" x-show="job" x-cloak>
-                        <span class="btn-spinner" x-show="job && job.status === 'running'" aria-hidden="true"></span>
-                        <span x-text="job ? (job.label + ' — ' + job.status) : ''"></span>
-                    </div>
-                    <pre class="console-out" x-show="job && job.log" x-text="job && job.log" x-cloak></pre>
-                    <pre class="console-out" x-show="!job && jobLog" x-text="jobLog" x-cloak></pre>
-                </div>
-            </div>
-        </template>
-    </section>
+                </section>
             </main>
         </div>
     </div>
 
-    <div x-show="paletteOpen" x-cloak class="modal-backdrop palette-backdrop" @click.self="closePalette()">
-        <section class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
+    <dialog class="modal-backdrop" x-effect="syncDialog($el, adding)" @cancel.prevent="adding = false" @click.self="adding = false" aria-labelledby="add-title">
+        <div class="modal">
+            <h2 id="add-title">Add site</h2>
+            <form class="import-form" @submit.prevent="addSite()">
+                <label>Site name
+                    <input type="text" x-model="newSite.name" @input="newSite.name = newSite.name.toLowerCase().replace(/[^a-z0-9-]/g, '')" placeholder="site-name" required :disabled="newSite.isLoading" x-ref="newSiteInput" autofocus autocomplete="off" aria-describedby="name-hint">
+                </label>
+                <p id="name-hint">Use lowercase letters, numbers and hyphens.</p>
+                <label>Site type
+                    <select x-model.boolean="newSite.isStatic" :disabled="newSite.isLoading">
+                        <option value="false">WordPress</option>
+                        <option value="true">static (no WordPress)</option>
+                    </select>
+                </label>
+                <label class="plain-toggle" x-show="!newSite.isStatic" title="Install WP-MCP and register the site with wp-mcp-cli">
+                    <input type="checkbox" x-model="newSite.agent" :disabled="newSite.isLoading">agent-ready (MCP)
+                </label>
+                <div x-show="newSite.error" role="alert">
+                    <p class="comp-error" x-text="newSite.error"></p>
+                    <details x-show="newSite.output">
+                        <summary>Creation error details</summary>
+                        <pre class="console-out" tabindex="0" x-text="newSite.output"></pre>
+                    </details>
+                </div>
+                <div class="modal-foot">
+                    <button class="btn" type="button" @click="adding = false" x-text="newSite.isLoading ? 'Close' : 'Cancel'"></button>
+                    <button class="btn primary" type="submit" :disabled="!newSite.name || newSite.isLoading">
+                        <span class="btn-spinner" x-show="newSite.isLoading" aria-hidden="true"></span>
+                        <span x-text="newSite.isLoading ? 'creating…' : 'Create'"></span>
+                    </button>
+                </div>
+            </form>
+        </div>
+    </dialog>
+
+    <dialog class="modal-backdrop" x-effect="syncDialog($el, !!deleteTarget)" @cancel.prevent="deleteTarget = null" @click.self="deleteTarget = null" aria-labelledby="delete-title" aria-describedby="delete-note">
+        <div class="modal">
+            <h2 id="delete-title">Delete site</h2>
+            <p id="delete-note" x-text="deleteTarget ? t(deleteTarget.type === 'WordPress' ? 'Delete :name? This removes its files and database.' : 'Delete :name? This removes its files.', { name: deleteTarget.name + '.localhost' }) : ''"></p>
+            <div class="modal-foot">
+                <button class="btn" type="button" @click="deleteTarget = null" autofocus>Cancel</button>
+                <button class="btn destructive" type="button" @click="deleteSite()">Delete site</button>
+            </div>
+        </div>
+    </dialog>
+
+    <dialog class="modal-backdrop" x-effect="syncDialog($el, paletteOpen)" @cancel.prevent="closePalette()" @click.self="closePalette()" aria-label="Command palette">
+        <section class="palette">
             <div class="palette-input-row">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 5 5"/></svg>
                 <input x-ref="paletteInput" x-model="paletteQuery" @input="paletteSelected = 0" @keydown.down.prevent="movePalette(1)" @keydown.up.prevent="movePalette(-1)" @keydown.enter.prevent="runPalette(paletteSelected)" type="text" placeholder="Search sites, services and actions..." autocomplete="off" spellcheck="false" role="combobox" aria-controls="palette-results" aria-expanded="true" :aria-activedescendant="paletteEntries.length ? 'palette-row-' + paletteSelected : undefined" aria-label="Search sites, services and actions">
@@ -8473,7 +8219,7 @@ if (is_file($__plak_connect_file)) {
                 <template x-for="(entry, index) in paletteEntries" :key="entry.key">
                     <div>
                         <div class="palette-group" x-show="index === 0 || entry.group !== paletteEntries[index - 1].group" x-text="entry.group"></div>
-                        <button type="button" class="palette-row" :id="'palette-row-' + index" :class="{ selected: index === paletteSelected }" role="option" :aria-selected="index === paletteSelected" @mouseenter="paletteSelected = index" @click="runPalette(index)">
+                        <button type="button" tabindex="-1" class="palette-row" :id="'palette-row-' + index" :class="{ selected: index === paletteSelected }" role="option" :aria-selected="index === paletteSelected" @mouseenter="paletteSelected = index" @click="runPalette(index)">
                             <span class="palette-icon" x-text="entry.icon"></span>
                             <span><b x-text="entry.label"></b><small x-text="entry.description"></small></span>
                             <span class="palette-hint" x-text="entry.hint"></span>
@@ -8484,12 +8230,13 @@ if (is_file($__plak_connect_file)) {
             </div>
             <div class="palette-foot"><span>↑ ↓ Navigate</span><span>↵ Select</span><span>Esc Close</span></div>
         </section>
-    </div>
+    </dialog>
 
-    <div x-show="shortcutsOpen" x-cloak class="modal-backdrop" @click.self="shortcutsOpen = false">
-        <section class="modal shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
-            <h3 id="shortcuts-title">Keyboard shortcuts</h3>
-            <p class="modal-sub">Move around Plak without lifting your hands from the keyboard.</p>
+    <dialog class="modal-backdrop" x-effect="syncDialog($el, shortcutsOpen)" @cancel.prevent="shortcutsOpen = false" @click.self="shortcutsOpen = false" aria-labelledby="shortcuts-title">
+        <section class="modal shortcuts-modal">
+            <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+            <label class="plain-toggle"><input type="checkbox" x-model="singleKeys" autofocus>Enable single-character shortcuts and sequences</label>
+            <p>Ctrl or ⌘ + K and Esc are always available.</p>
             <dl class="shortcut-list">
                 <div><dt>Open command palette</dt><dd><kbd>⌘ K</kbd> / <kbd>Ctrl K</kbd></dd></div>
                 <div><dt>Quick search</dt><dd><kbd>/</kbd></dd></div>
@@ -8500,26 +8247,27 @@ if (is_file($__plak_connect_file)) {
                 <div><dt>Add site</dt><dd><kbd>a</kbd></dd></div>
                 <div><dt>Toggle theme</dt><dd><kbd>t</kbd></dd></div>
                 <div><dt>Show shortcuts</dt><dd><kbd>?</kbd></dd></div>
+                <div><dt>Move between sites</dt><dd><kbd>↑</kbd><kbd>↓</kbd></dd></div>
                 <div><dt>Close dialog</dt><dd><kbd>Esc</kbd></dd></div>
             </dl>
             <div class="modal-foot"><span>PLAK LOCAL / SHORTCUTS</span><button class="pill" type="button" @click="shortcutsOpen = false">close</button></div>
         </section>
-    </div>
+    </dialog>
 
-    <div x-show="serviceLogs.open" x-cloak class="modal-backdrop" @click.self="closeServiceLogs()">
-        <section class="modal logs-modal" role="dialog" aria-modal="true" aria-labelledby="service-logs-title">
+    <dialog class="modal-backdrop" x-effect="syncDialog($el, serviceLogs.open)" @cancel.prevent="closeServiceLogs()" @click.self="closeServiceLogs()" aria-labelledby="service-logs-title">
+        <section class="modal logs-modal">
             <h3 id="service-logs-title" x-text="serviceLogs.service ? serviceLogs.service.charAt(0).toUpperCase() + serviceLogs.service.slice(1) + ' logs' : 'Service logs'"></h3>
             <p class="logs-file" x-text="serviceLogs.file || ''"></p>
             <p class="comp-error" x-show="serviceLogs.error" x-text="serviceLogs.error"></p>
             <p class="comp-loading" x-show="serviceLogs.loading">Reading logs…</p>
-            <pre class="console-out" x-show="!serviceLogs.loading && !serviceLogs.error" x-text="(serviceLogs.lines || []).join('\n')"></pre>
+            <pre class="console-out" tabindex="0" x-show="!serviceLogs.loading && !serviceLogs.error" x-text="(serviceLogs.lines || []).join('\n')"></pre>
             <div class="modal-foot"><span>PLAK LOCAL / LOGS</span><button class="pill" type="button" @click="closeServiceLogs()">close</button></div>
         </section>
-    </div>
+    </dialog>
 
-    <div x-show="showDbModal" x-transition.opacity class="modal-backdrop" @click.self="showDbModal = false" @keydown.escape.window="showDbModal = false" style="display: none;">
+    <dialog class="modal-backdrop" x-effect="syncDialog($el, showDbModal)" @cancel.prevent="showDbModal = false" @click.self="showDbModal = false" aria-labelledby="credentials-title">
         <div class="modal">
-            <h3>Database credentials</h3>
+            <h2 id="credentials-title">Database credentials</h2>
             <p class="modal-sub">Plak uses these to create new WordPress databases.</p>
             <div class="db-creds">
                 <div class="db-cred-row">
@@ -8536,14 +8284,14 @@ if (is_file($__plak_connect_file)) {
                 <button class="pill" @click="showDbModal = false">close</button>
             </div>
         </div>
-    </div>
+    </dialog>
 
-    <div x-show="snackbar.visible" x-transition.opacity.duration.200ms class="snackbar" :class="{ error: snackbar.isError }" x-text="snackbar.message" style="display: none;"></div>
+    <div class="snackbar" role="status" :class="{ error: snackbar.isError }" x-text="snackbar.visible ? snackbar.message : ''"></div>
 
-    <div x-show="showMail" x-transition.opacity class="modal-backdrop" @click.self="closeMail()" @keydown.escape.window="showMail && closeMail()" style="display: none;">
+    <dialog class="modal-backdrop" x-effect="syncDialog($el, showMail)" @cancel.prevent="closeMail()" @click.self="closeMail()" aria-labelledby="mail-title">
         <div class="modal mail-modal">
             <div class="mail-head">
-                <h3>Mail <span class="mail-scope" x-text="mailScope === 'site' ? '· ' + mailSiteName : '· all sites'"></span></h3>
+                <h2 id="mail-title">All mail</h2>
                 <div class="mail-head-actions">
                     <span class="comp-badge" x-show="mailUnread" x-cloak x-text="mailUnread + ' unread'"></span>
                     <button class="pill" @click="loadMail()" :disabled="mailLoading" x-text="mailLoading ? '…' : 'refresh'"></button>
@@ -8551,81 +8299,28 @@ if (is_file($__plak_connect_file)) {
                 </div>
             </div>
 
-            <template x-if="!mailSelected">
-                <div>
-                    <div class="mail-controls">
-                        <input type="text" class="filter-input log-search" x-model="mailSearch" @input.debounce.400ms="loadMail()" placeholder="search mail…" spellcheck="false" autocomplete="off" autocapitalize="off">
-                    </div>
-                    <p class="comp-error" x-show="mailError" x-text="mailError" x-cloak></p>
-                    <p class="comp-loading" x-show="mailOffline" x-cloak>Mailpit is not reachable. Start it with <code>plak install</code>.</p>
-                    <ul class="mail-list" x-show="!mailOffline" x-cloak>
-                        <template x-for="m in mailMessages" :key="m.id">
-                            <li class="mail-row" :class="{ unread: !m.read }">
-                                <button type="button" class="mail-open" @click="openMessage(m.id)">
-                                    <span class="mail-from" x-text="m.from"></span>
-                                    <span class="mail-subject" x-text="m.subject"></span>
-                                    <span class="mail-snippet" x-text="m.snippet"></span>
-                                </button>
-                                <div class="mail-row-meta">
-                                    <span class="comp-badge" x-show="m.site" x-cloak x-text="m.site"></span>
-                                    <span class="comp-badge" x-show="m.attachments" x-cloak x-text="'📎 ' + m.attachments"></span>
-                                    <span class="mail-date" x-text="m.created ? new Date(m.created).toLocaleString(locale || undefined) : ''"></span>
-                                    <button type="button" class="site-action-btn" @click="toggleSeen(m)" x-text="m.read ? 'unread' : 'read'"></button>
-                                    <button type="button" class="site-action-btn danger" @click="deleteMail(m.id)">delete</button>
-                                </div>
-                            </li>
-                        </template>
-                        <li class="empty" x-show="mailMessages.length === 0" x-cloak>No messages.</li>
-                    </ul>
-                    <p class="comp-hint" x-text="mailNote"></p>
-                </div>
-            </template>
-
-            <template x-if="mailSelected">
-                <div class="mail-detail">
-                    <div class="mail-detail-head">
-                        <button class="site-action-btn" @click="closeMessage()">← back</button>
-                        <div class="mail-detail-subject" x-text="mailDetail ? mailDetail.subject : '…'"></div>
-                    </div>
-                    <p class="mail-detail-meta" x-show="mailDetail" x-cloak x-text="mailDetail && (mailDetail.from + '  →  ' + (mailDetail.to || []).join(', '))"></p>
-                    <p class="comp-error" x-show="mailDetailError" x-text="mailDetailError" x-cloak></p>
-                    <template x-if="mailDetail">
-                        <div>
-                            <div class="mail-links" x-show="mailDetail.links && mailDetail.links.length" x-cloak>
-                                <template x-for="l in mailDetail.links" :key="l">
-                                    <button type="button" class="console-hist-btn" @click="copyLink(l)" :title="'Copy ' + l" x-text="l"></button>
-                                </template>
-                            </div>
-                            <label class="plain-toggle mail-imgtoggle">
-                                <input type="checkbox" x-model="mailShowImages"> load remote images
-                            </label>
-                            <iframe class="mail-frame" sandbox="" referrerpolicy="no-referrer" :srcdoc="mailFrameHtml()" x-show="mailDetail.html" x-cloak></iframe>
-                            <pre class="console-out" x-show="!mailDetail.html" x-text="mailDetail.text"></pre>
-                        </div>
-                    </template>
-                </div>
-            </template>
+            <template x-if="showMail"><div><?php plak_site_mailbox(); ?></div></template>
         </div>
-    </div>
+    </dialog>
 
-    <div x-show="showImport" x-transition.opacity class="modal-backdrop" @click.self="!job && (showImport = false)" @keydown.escape.window="showImport && !job && (showImport = false)" style="display: none;">
+    <dialog class="modal-backdrop" x-effect="syncDialog($el, showImport)" @cancel.prevent="showImport = false" @click.self="showImport = false" aria-labelledby="import-title">
         <div class="modal">
-            <h3>Import a backup</h3>
+            <h2 id="import-title">Import a backup</h2>
             <p class="modal-sub">Create a new site from a Plak, Local or hosting backup (zip, tar.gz, tgz or tar).</p>
             <form class="import-form" @submit.prevent="importBackup()">
-                <input type="text" class="filter-input console-input" x-model="importName" @input="importName = importName.toLowerCase().replace(/[^a-z0-9-]/g, '')" placeholder="new-site-name" required :disabled="!!job" autocomplete="off">
-                <input type="file" class="import-file" x-ref="importFile" accept=".zip,.tar,.gz,.tgz" :disabled="!!job">
-                <p class="comp-error" x-show="importError" x-text="importError" x-cloak></p>
+                <label>Site name<input type="text" x-model="importName" @input="importName = importName.toLowerCase().replace(/[^a-z0-9-]/g, '')" placeholder="new-site-name" required :disabled="!!job" autocomplete="off" autofocus></label>
+                <label>Backup file<input type="file" class="import-file" x-ref="importFile" accept=".zip,.tar,.gz,.tgz" :disabled="!!job" required></label>
+                <p class="comp-error" role="alert" x-show="importError" x-text="importError" x-cloak></p>
                 <div class="modal-foot">
-                    <span x-text="job ? (job.label + ' — ' + job.status) : ''"></span>
+                    <span role="status" x-text="job ? (job.label + ' — ' + job.status) : ''"></span>
                     <div class="comp-actions">
-                        <button type="button" class="pill" @click="showImport = false" :disabled="job && job.status === 'running'">close</button>
+                        <button type="button" class="pill" @click="showImport = false">close</button>
                         <button type="submit" class="pill primary" :disabled="!importName || !!job" x-text="job && job.status === 'running' ? 'importing…' : 'import'"></button>
                     </div>
                 </div>
             </form>
         </div>
-    </div>
+    </dialog>
 
     <script>
         const PORT_SUFFIX = '<?= $__plak_site_port_suffix ?>';
@@ -8637,9 +8332,12 @@ if (is_file($__plak_connect_file)) {
             Alpine.data('dashboard', () => ({
                 // Follow the saved panel theme; first visits start light like
                 // panel.plak.work. `theme` is kept as a migration fallback.
-                theme: localStorage.getItem('plak-theme') || localStorage.getItem('theme') || 'light',
+                theme: document.documentElement?.dataset.theme || 'light',
                 locale: window.PlakI18n ? window.PlakI18n.locale : 'en',
                 sidebarOpen: false,
+                singleKeys: true,
+                moreSite: null,
+                deleteTarget: null,
                 view: 'overview',
                 staticSites: [],
                 staticLoading: false,
@@ -8648,6 +8346,11 @@ if (is_file($__plak_connect_file)) {
                 editorMode: 'grid',
                 servicesData: null,
                 servicesLoading: false,
+                services: [
+                    { key: 'caddy', name: 'Caddy', icon: 'server', description: 'Web server · PHP', action: 'Open dashboard' },
+                    { key: 'mariadb', name: 'MariaDB', icon: 'db', description: 'Database', action: 'Open Adminer' },
+                    { key: 'mailpit', name: 'Mailpit', icon: 'mail', description: 'Mail catcher', action: 'Open Mailpit' },
+                ],
                 paletteOpen: false,
                 paletteQuery: '',
                 paletteSelected: 0,
@@ -8662,8 +8365,15 @@ if (is_file($__plak_connect_file)) {
                 // a navigable, linkable address (#/site/<name>) that works with
                 // back/forward.
                 detailSite: null,
+                detailTab: 'general',
                 detailInfo: null,
                 detailLoading: false,
+                quickActions: [
+                    { key: 'mail', label: 'Site inbox' },
+                    { key: 'logs', label: 'View logs' },
+                    { key: 'traffic', label: 'View traffic' },
+                    { key: 'backups', label: 'Create snapshot' },
+                ],
                 // Plugins/themes panel for the open WordPress site.
                 compTab: 'plugins',
                 compItems: [],
@@ -8672,7 +8382,6 @@ if (is_file($__plak_connect_file)) {
                 compChecked: false,
                 compBusy: {},
                 compArm: null,
-                compArmTimer: null,
                 // Tools panel (users / cron / WP-CLI console) for the open site.
                 toolTab: 'users',
                 toolItems: [],
@@ -8713,6 +8422,7 @@ if (is_file($__plak_connect_file)) {
                 mailDetail: null,
                 mailDetailError: null,
                 mailShowImages: false,
+                mailAutoRefresh: true,
                 mailPoll: null,
                 // Backups, long-running jobs and the import form (CLI-16).
                 snapshots: [],
@@ -8729,9 +8439,8 @@ if (is_file($__plak_connect_file)) {
                 importError: null,
                 isRefreshingSizes: false,
                 filter: '',
-                typeFilter: null, // null | 'WordPress' | 'Static' — set via the row type pills, cleared via the chip × or overall filter clear
-                sort: 'name',
-                sortModes: ['name', 'size', 'modified'],
+                typeFilter: '',
+                sort: '',
                 newSite: { name: '', isStatic: false, agent: false, isLoading: false, error: '', output: '' },
                 snackbar: { visible: false, message: '', isError: false, timer: null },
                 // Persistent dismissible banners for newly-created sites — the
@@ -8741,6 +8450,44 @@ if (is_file($__plak_connect_file)) {
                 deleteQueue: [],
                 isProcessingQueue: false,
 
+                t(key, vars) {
+                    void this.locale;
+                    if (window.PlakI18n) return window.PlakI18n.t(key, vars);
+                    return vars ? key.replace(':name', () => vars.name) : key;
+                },
+                siteLabel(action, site) {
+                    return this.t(action) + ' · ' + site.name + '.localhost';
+                },
+                get isWP() { return this.detailSite?.type === 'WordPress'; },
+                get detailSections() {
+                    const sections = [{ key: 'general', label: 'General' }];
+                    if (this.isWP) {
+                        if (this.detailSite.multisite_mode || this.detailInfo?.network?.sites) {
+                            sections.push({ key: 'network', label: 'Multisite' });
+                        }
+                        sections.push(
+                            { key: 'plugins', label: 'Plugins' }, { key: 'themes', label: 'Themes' },
+                            { key: 'users', label: 'Users' }, { key: 'cron', label: 'Cron' },
+                            { key: 'console', label: 'WP-CLI console' }
+                        );
+                    }
+                    return sections.concat([
+                        { key: 'logs', label: 'Logs' }, { key: 'traffic', label: 'Traffic' },
+                        { key: 'mail', label: 'Mail' }, { key: 'backups', label: 'Backups' },
+                    ]);
+                },
+                get sectionTitle() {
+                    if (this.detailTab === 'general') return 'Site overview';
+                    return this.detailSections.find(s => s.key === this.detailTab)?.label || '';
+                },
+                get siteAccess() {
+                    if (!this.detailSite) return [];
+                    return [
+                        { label: 'URL', value: this.detailSite.domain, copy: 'Copy URL' },
+                        { label: 'Folder', value: this.detailSite.full_path, display: this.detailSite.display_path, copy: 'Copy path' },
+                        { label: 'Public root', value: this.detailSite.full_path + '/public', display: this.detailSite.display_path + '/public', copy: 'Copy public root' },
+                    ];
+                },
                 get adminerUrl() { return 'https://db.plak.localhost' + PORT_SUFFIX; },
                 get mailpitUrl() { return 'https://mail.plak.localhost' + PORT_SUFFIX; },
                 get diagLoading() { return this.logLoading || this.trafficLoading; },
@@ -8763,10 +8510,10 @@ if (is_file($__plak_connect_file)) {
                 },
                 get servicesSummary() {
                     if (!this.servicesData) return this.servicesLoading ? 'Checking services…' : 'Services unavailable';
-                    return this.servicesData.all_running ? 'All systems running' : this.runningServices + ' of 3 running';
+                    return this.servicesData.all_running ? 'Caddy, MariaDB and Mailpit running' : this.runningServices + ' of 3 running';
                 },
                 get crumbLabel() {
-                    if (this.detailSite) return this.detailSite.name;
+                    if (this.detailSite) return this.detailSite.domain.replace(/^https?:\/\//, '');
                     return { overview: 'Overview', websites: 'Websites', editor: 'Editor', services: 'Services' }[this.view] || 'Overview';
                 },
                 get editorSites() {
@@ -8785,13 +8532,13 @@ if (is_file($__plak_connect_file)) {
                 },
                 get paletteEntries() {
                     const query = this.paletteQuery.trim().toLowerCase();
-                    const match = (...values) => !query || values.some(v => String(v || '').toLowerCase().includes(query));
+                    const match = (...values) => !query || values.some(v => String(v || '').toLowerCase().includes(query) || this.t(v).toLowerCase().includes(query));
                     const entries = [];
 
                     this.sites.forEach(site => {
                         const isStatic = site.type !== 'WordPress';
                         const label = site.name + '.localhost';
-                        const description = isStatic ? 'Static · Edit in HTML editor' : 'WordPress · Open site';
+                        const description = isStatic ? 'Static HTML' : 'WordPress';
                         const keywords = [
                             site.name,
                             site.type,
@@ -8803,12 +8550,9 @@ if (is_file($__plak_connect_file)) {
                             group: 'Sites',
                             label,
                             description,
-                            hint: isStatic ? 'Edit ↵' : 'Open',
+                            hint: 'Manage',
                             icon: isStatic ? 'ST' : 'WP',
-                            action: () => {
-                                if (isStatic) this.openEditorSite(site);
-                                else window.open(site.domain, '_blank', 'noopener');
-                            },
+                            action: () => this.openSite(site),
                         });
                     });
 
@@ -8825,8 +8569,9 @@ if (is_file($__plak_connect_file)) {
                     [
                         { label: 'Add site', description: 'WordPress or static', hint: 'a', icon: '+', keywords: 'add create new wordpress site', action: () => this.startAddSite(false) },
                         { label: 'Add static site', description: 'Create a static site and edit it', hint: 'static', icon: 'ST', keywords: 'add create new static html site', action: () => this.newStaticSite() },
+                        { label: 'Inbox', description: 'All mail', hint: 'Mailpit', icon: 'M', keywords: 'inbox mail messages', action: () => this.openMail('all') },
                         { label: 'Reload stack', description: 'Reload Caddy and the local stack', hint: 'reload', icon: '↻', keywords: 'reload restart caddy stack', action: () => this.reloadStack() },
-                        { label: 'Open cloud panel', description: 'cloud.plak.io', hint: 'External', icon: '↗', keywords: 'cloud panel production', action: () => window.open('https://cloud.plak.io/', '_blank', 'noopener') },
+                        { label: 'Open cloud panel', description: 'Plak Cloud', hint: 'External', icon: '↗', keywords: 'cloud panel production', action: () => window.open(document.querySelector('.ctx-link').href, '_blank', 'noopener') },
                         { label: 'Toggle theme', description: this.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode', hint: 't', icon: '◐', keywords: 'theme dark light', action: () => this.toggleTheme() },
                         { label: 'Keyboard shortcuts', description: 'Search, navigation and actions', hint: '?', icon: '⌘', keywords: 'keyboard shortcuts keys help', action: () => { this.shortcutsOpen = true; } },
                     ].forEach(entry => {
@@ -8842,41 +8587,41 @@ if (is_file($__plak_connect_file)) {
                         entries.push({ ...entry, key: 'service-' + entry.label, group: 'Services', hint: 'Open' });
                     });
 
+                    if (!this.singleKeys) entries.forEach(entry => {
+                        if (/^(g [owes]|[at?])$/.test(entry.hint)) entry.hint = '';
+                    });
                     return entries;
                 },
+                get sortKey() { return this.sort || (this.view === 'overview' ? 'modified' : 'name'); },
+                get showRecent() {
+                    return this.view === 'overview' && !this.filter.trim() && !this.typeFilter && this.sortKey === 'modified';
+                },
                 get filteredSites() {
-                    // Two independent filters ANDed together: typeFilter (chip,
-                    // exact match on site.type) and filter (free text, substring
-                    // match on name OR type). Keeping them separate means the
-                    // user can type anything in the input without worrying about
-                    // stepping on the type constraint.
+                    // Filter the entire inventory before limiting the overview.
                     let base = [...this.sites];
                     if (this.typeFilter) {
-                        base = base.filter(s => s.type === this.typeFilter);
+                        base = base.filter(s => this.typeFilter === 'Multisite' ? !!s.multisite_mode : s.type === this.typeFilter);
                     }
                     const q = this.filter.trim().toLowerCase();
                     if (q) {
-                        base = base.filter(s =>
-                            s.name.toLowerCase().includes(q) ||
-                            (s.type || '').toLowerCase().includes(q));
+                        base = base.filter(s => [
+                            s.domain, s.type, this.t(s.type), s.type === 'WordPress' ? 'wp' : 'html',
+                            s.multisite_mode ? this.t('Multisite') : '',
+                        ].some(value => value.toLowerCase().includes(q)));
                     }
-                    if (this.sort === 'size') {
+                    if (this.sortKey === 'size') {
                         base.sort((a, b) => (b.size_bytes || 0) - (a.size_bytes || 0));
-                    } else if (this.sort === 'modified') {
+                    } else if (this.sortKey === 'modified') {
                         base.sort((a, b) => (b.modified_at || 0) - (a.modified_at || 0));
                     } else {
                         base.sort((a, b) => a.name.localeCompare(b.name));
                     }
-                    return base;
-                },
-
-                get typeFilterLabel() {
-                    return this.typeFilter === 'WordPress' ? 'type: wp' : 'type: static';
+                    return this.showRecent ? base.slice(0, 5) : base;
                 },
 
                 clearAllFilters() {
                     this.filter = '';
-                    this.typeFilter = null;
+                    this.typeFilter = '';
                 },
                 get siteCountLabel() {
                     const total = this.sites.length;
@@ -8892,7 +8637,20 @@ if (is_file($__plak_connect_file)) {
                             : (window.PlakI18n ? window.PlakI18n.locale : 'en');
                     });
                     this.applyTheme();
-                    this.$watch('theme', () => { this.applyTheme(); localStorage.setItem('plak-theme', this.theme); });
+                    this.$watch('theme', () => {
+                        this.applyTheme();
+                        try { localStorage.setItem('plak-theme', this.theme); } catch {}
+                    });
+                    try { this.singleKeys = localStorage.getItem('plak-single-keys') !== 'off'; } catch {}
+                    this.$watch('singleKeys', enabled => {
+                        this.pendingGo = 0;
+                        try { localStorage.setItem('plak-single-keys', enabled ? 'on' : 'off'); } catch {}
+                    });
+                    window.matchMedia('(max-width: 960px)').addEventListener('change', e => {
+                        if (!e.matches) this.sidebarOpen = false;
+                        if (e.matches && this.$refs.sidebar.contains(document.activeElement)) this.$refs.menuToggle.focus();
+                    });
+                    this.$watch('locale', () => this.updateTitle());
 
                     window.addEventListener('keydown', (e) => this.handleShortcuts(e));
 
@@ -8905,7 +8663,7 @@ if (is_file($__plak_connect_file)) {
                             this.refreshSizes();
                         }
                         // Honour a deep link (#/site/<name>) after sites load.
-                        this.applyHash();
+                        this.applyHash(false);
                     });
 
                     window.addEventListener('hashchange', () => this.applyHash());
@@ -8914,83 +8672,146 @@ if (is_file($__plak_connect_file)) {
                     this.resumeJob();
                 },
 
-                // Hash routing for the per-site view: #/site/<name>.
-                parseSiteHash() {
-                    const m = /^#\/site\/(.+)$/.exec(window.location.hash || '');
-                    return m ? decodeURIComponent(m[1]) : null;
+                siteHash(site, section = 'general') {
+                    return '#/site/' + encodeURIComponent(site.name) + (section === 'general' ? '' : '/' + section);
                 },
 
-                applyHash() {
-                    const name = this.parseSiteHash();
+                // Preserve #/site/<name> and allow bookmarking individual tools.
+                applyHash(moveFocus = true) {
+                    const route = /^#\/site\/([^/]+)(?:\/([a-z]+))?\/?$/.exec(window.location.hash);
+                    const site = route && this.sites.find(s => encodeURIComponent(s.name) === route[1]);
+                    const sameSite = site && site.name === this.detailSite?.name;
                     const view = this.parseViewHash();
-
-                    if (name && this.sites.some(s => s.name === name)) {
-                        this.view = this.view === 'websites' ? 'websites' : 'overview';
-                        const previous = this.detailSite ? this.detailSite.name : null;
-                        this.detailSite = this.sites.find(s => s.name === name);
-                        if (previous !== name) {
-                            // Reset the components panel for the new site.
-                            this.compTab = 'plugins';
+                    this.sidebarOpen = false;
+                    this.moreSite = null;
+                    if (this.showMail || this.detailTab === 'mail') this.closeMail();
+                    this.compArm = this.snapArm = this.snapArmDel = null;
+                    if (site) {
+                        this.view = 'site';
+                        this.detailSite = site;
+                        if (!sameSite) {
+                            this.detailInfo = null;
+                            this.detailLoading = false;
                             this.compItems = [];
                             this.compError = null;
                             this.compChecked = false;
                             this.compBusy = {};
-                            this.compArm = null;
-                            // Reset the tools panel and load its default tab.
-                            this.toolTab = 'users';
                             this.toolItems = [];
                             this.toolError = null;
                             this.toolBusy = {};
+                            this.toolLoading = false;
                             this.consoleInput = '';
                             this.consoleOutput = '';
                             this.consoleResult = null;
                             this.consoleHistory = [];
-                            // Reset diagnostics and load logs for the new site.
-                            this.diagTab = 'logs';
                             this.logSource = 'php';
                             this.logLevel = 'all';
                             this.logQuery = '';
                             this.logItems = [];
                             this.logError = null;
+                            this.logLoading = false;
                             this.logTruncated = false;
                             this.logAvailable = {};
                             this.traffic = null;
+                            this.trafficLoading = false;
                             this.trafficError = null;
-                            // Reset backups for the new site.
                             this.snapshots = [];
                             this.snapError = null;
                             this.snapNote = '';
-                            this.snapArm = null;
-                            this.snapArmDel = null;
-                            if (this.detailSite.type === 'WordPress') this.loadTool(name);
-                            this.loadLogs(name);
-                            this.loadSnapshots(name);
-                            this.$nextTick(() => {
-                                const detail = document.getElementById('site-detail');
-                                if (detail) detail.scrollIntoView({ block: 'start' });
-                            });
+                            this.snapLoading = false;
                         }
-                        return;
-                    }
-
-                    this.detailSite = null;
-                    this.detailInfo = null;
-                    this.compItems = [];
-                    this.toolItems = [];
-                    this.view = view || 'overview';
-                    if (this.view === 'editor') this.loadStaticSites();
-                    if (this.view === 'services') this.loadServices();
-                },
-
-                closeSiteDetail() {
-                    if (this.parseSiteHash()) {
-                        // Clears the hash and fires hashchange, which closes it.
-                        window.location.hash = this.view === 'websites' ? '#/websites' : '';
+                        const tab = this.detailSections.find(s => s.key === route[2])?.key || 'general';
+                        this.detailTab = tab;
+                        if (tab === 'plugins' || tab === 'themes') this.setCompTab(tab);
+                        else if (['users', 'cron', 'console'].includes(tab)) this.setToolTab(tab);
+                        else if (tab === 'logs' || tab === 'traffic') this.setDiagTab(tab);
+                        else if (tab === 'mail') this.openMail('site', site.name);
+                        else if (tab === 'backups') this.loadSnapshots(site.name);
+                        else this.refreshDetail();
                     } else {
                         this.detailSite = null;
                         this.detailInfo = null;
-                        this.compItems = [];
-                        this.toolItems = [];
+                        this.detailTab = 'general';
+                        this.view = view || 'overview';
+                        if (this.view === 'editor') this.loadStaticSites();
+                        if (this.view === 'services' && !this.servicesLoading) this.loadServices();
+                    }
+                    this.updateTitle();
+                    if (moveFocus) this.$nextTick(() => this.focusPage(!!sameSite));
+                },
+
+                refreshDetail() {
+                    const site = this.detailSite;
+                    if (!site) return;
+                    if (this.isWP) this.loadSiteInfo(site.name);
+                    else this.loadStaticSites();
+                    if (this.detailTab === 'general') this.loadSnapshots(site.name);
+                },
+
+                updateTitle() {
+                    const title = this.detailSite ? this.t(this.sectionTitle) + ' · ' + this.crumbLabel : this.t(this.crumbLabel);
+                    document.title = title + ' · Plak Local';
+                },
+
+                focusPage(section = false) {
+                    const heading = section ? document.getElementById('section-title')
+                        : [...document.querySelectorAll('main h1')].find(el => el.getClientRects().length);
+                    if (!heading || document.querySelector('dialog[open]')) return;
+                    heading.focus({ preventScroll: true });
+                    if (section) heading.scrollIntoView({ block: window.innerWidth <= 760 ? 'start' : 'nearest' });
+                    else window.scrollTo(0, 0);
+                },
+
+                syncDialog(dialog, open) {
+                    if (open && !dialog.open) dialog.showModal();
+                    if (!open && dialog.open) dialog.close();
+                },
+
+                openSidebar() {
+                    this.sidebarOpen = true;
+                    this.$nextTick(() => {
+                        this.$refs.sidebar.scrollTop = 0;
+                        this.$refs.sidebar.querySelector('.sidebar-brand').focus({ preventScroll: true });
+                    });
+                },
+
+                closeSidebar() {
+                    this.sidebarOpen = false;
+                    this.$nextTick(() => this.$refs.menuToggle.focus({ preventScroll: true }));
+                },
+
+                sidebarTab(event) {
+                    if (!this.sidebarOpen) return;
+                    const items = [...this.$refs.sidebar.querySelectorAll('a[href],button:enabled')].filter(el => el.offsetWidth);
+                    const first = items[0], last = items[items.length - 1];
+                    if (event.target === (event.shiftKey ? first : last)) {
+                        event.preventDefault();
+                        (event.shiftKey ? last : first).focus();
+                    }
+                },
+
+                toggleMore(button, site) {
+                    this.moreSite = this.moreSite === site.name ? null : site.name;
+                    if (this.moreSite) this.$nextTick(() => {
+                        const menu = button.nextElementSibling;
+                        [...menu.children].find(el => el.offsetWidth && !el.disabled)?.focus();
+                        menu.scrollIntoView({ block: 'nearest' });
+                    });
+                },
+
+                closeMore(wrap) {
+                    this.moreSite = null;
+                    wrap.querySelector('button').focus();
+                },
+
+                moveRow(event, direction) {
+                    if (this.moreSite || event.altKey || event.ctrlKey || event.metaKey) return;
+                    const row = event.currentTarget;
+                    const sibling = direction > 0 ? row.nextElementSibling : row.previousElementSibling;
+                    const manage = sibling?.querySelector('.manage');
+                    if (manage) {
+                        event.preventDefault();
+                        manage.focus();
                     }
                 },
 
@@ -9000,16 +8821,15 @@ if (is_file($__plak_connect_file)) {
                     this.detailLoading = true;
                     try {
                         const res = await this.apiPost('site_info', { site_name: name });
-                        if (res.success) {
+                        if (res.success && this.detailSite?.name === name) {
                             this.detailInfo = res.info || {};
                         }
                     } finally {
-                        this.detailLoading = false;
+                        if (this.detailSite?.name === name) this.detailLoading = false;
                     }
                 },
 
                 setCompTab(tab) {
-                    if (this.compTab === tab) return;
                     this.compTab = tab;
                     this.compItems = [];
                     this.compError = null;
@@ -9024,10 +8844,11 @@ if (is_file($__plak_connect_file)) {
                 async loadComponents(name, opts = {}) {
                     this.compLoading = true;
                     this.compError = null;
-                    const action = this.compTab === 'plugins' ? 'site_plugins' : 'site_themes';
+                    const tab = this.compTab;
+                    const action = tab === 'plugins' ? 'site_plugins' : 'site_themes';
                     const res = await this.apiPost(action, { site_name: name, check: !!opts.check });
                     // Ignore a response that arrives after the user navigated away.
-                    if (!this.detailSite || this.detailSite.name !== name) return;
+                    if (this.detailSite?.name !== name || this.compTab !== tab) return;
                     this.compLoading = false;
                     if (!res.success) {
                         this.compError = res.message || 'wp-cli failed.';
@@ -9063,34 +8884,34 @@ if (is_file($__plak_connect_file)) {
 
                 async componentOp(tab, item, op) {
                     if (this.compBusy[item.name]) return;
+                    const name = this.detailSite.name;
                     this.compBusy = { ...this.compBusy, [item.name]: op };
                     const res = await this.apiPost(tab === 'plugins' ? 'site_plugin_op' : 'site_theme_op',
-                        { site_name: this.detailSite.name, slug: item.name, op, status: item.status });
+                        { site_name: name, slug: item.name, op, status: item.status });
+                    if (this.detailSite?.name !== name) return;
                     const busy = { ...this.compBusy };
                     delete busy[item.name];
                     this.compBusy = busy;
                     const last = (res.message || '').split('\n').filter(Boolean).pop() || '';
                     this.showSnack(last.replace(/^(Success|Error|Warning): /, '') || (res.success ? 'Done.' : 'Failed.'), !res.success);
-                    if (res.success) this.loadComponents(this.detailSite.name);
+                    if (res.success && this.detailTab === tab) this.loadComponents(name);
                 },
 
-                // Two-step delete: the first click arms, the second confirms.
+                // Confirm without a time limit. Moving focus or pressing Escape
+                // disarms the button, as does leaving this section.
                 componentDelete(tab, item) {
                     if (this.canDelete(item) !== true) return;
                     if (this.compArm !== item.name) {
                         this.compArm = item.name;
-                        clearTimeout(this.compArmTimer);
-                        this.compArmTimer = setTimeout(() => { this.compArm = null; }, 3500);
                         return;
                     }
                     this.compArm = null;
-                    clearTimeout(this.compArmTimer);
                     this.componentOp(tab, item, 'delete');
                 },
 
                 setToolTab(tab) {
-                    if (this.toolTab === tab) return;
                     this.toolTab = tab;
+                    this.toolLoading = false;
                     this.toolItems = [];
                     this.toolError = null;
                     this.toolBusy = {};
@@ -9102,9 +8923,10 @@ if (is_file($__plak_connect_file)) {
                 async loadTool(name) {
                     this.toolLoading = true;
                     this.toolError = null;
-                    const action = this.toolTab === 'cron' ? 'site_cron' : 'site_users';
+                    const tab = this.toolTab;
+                    const action = tab === 'cron' ? 'site_cron' : 'site_users';
                     const res = await this.apiPost(action, { site_name: name });
-                    if (!this.detailSite || this.detailSite.name !== name) return;
+                    if (this.detailSite?.name !== name || this.toolTab !== tab) return;
                     this.toolLoading = false;
                     if (!res.success) {
                         this.toolError = res.message || 'wp-cli failed.';
@@ -9130,7 +8952,9 @@ if (is_file($__plak_connect_file)) {
                 async runCron(hook) {
                     if (this.toolBusy[hook]) return;
                     this.toolBusy = { ...this.toolBusy, [hook]: true };
-                    const res = await this.apiPost('site_cron_run', { site_name: this.detailSite.name, hook });
+                    const name = this.detailSite.name;
+                    const res = await this.apiPost('site_cron_run', { site_name: name, hook });
+                    if (this.detailSite?.name !== name || this.detailTab !== 'cron') return;
                     const busy = { ...this.toolBusy };
                     delete busy[hook];
                     this.toolBusy = busy;
@@ -9168,7 +8992,9 @@ if (is_file($__plak_connect_file)) {
                     const args = this.tokenizeConsole(this.consoleInput);
                     if (!args.length || this.toolLoading) return;
                     this.toolLoading = true;
-                    const res = await this.apiPost('site_wpcli', { site_name: this.detailSite.name, args });
+                    const name = this.detailSite.name;
+                    const res = await this.apiPost('site_wpcli', { site_name: name, args });
+                    if (this.detailSite?.name !== name || this.toolTab !== 'console') return;
                     this.toolLoading = false;
                     this.consoleResult = res;
                     this.consoleOutput = String(res.output || res.message || '').replace(/\s+$/, '');
@@ -9179,7 +9005,6 @@ if (is_file($__plak_connect_file)) {
                 },
 
                 setDiagTab(tab) {
-                    if (this.diagTab === tab) return;
                     this.diagTab = tab;
                     if (!this.detailSite) return;
                     if (tab === 'logs') this.loadLogs(this.detailSite.name);
@@ -9254,9 +9079,19 @@ if (is_file($__plak_connect_file)) {
                 },
 
                 openMail(scope = 'all', siteName = null) {
+                    if (scope === 'all' && this.detailTab === 'mail') {
+                        window.addEventListener('hashchange', () => this.openMail('all'), { once: true });
+                        this.setView('overview');
+                        return;
+                    }
                     this.mailScope = scope;
-                    this.mailSiteName = siteName || (this.detailSite ? this.detailSite.name : '');
-                    this.showMail = true;
+                    this.mailSiteName = siteName || '';
+                    this.showMail = scope === 'all';
+                    this.mailMessages = [];
+                    this.mailSearch = '';
+                    this.mailUnread = 0;
+                    this.mailError = null;
+                    this.mailOffline = false;
                     this.mailSelected = null;
                     this.mailDetail = null;
                     this.mailDetailError = null;
@@ -9266,6 +9101,8 @@ if (is_file($__plak_connect_file)) {
 
                 closeMail() {
                     this.showMail = false;
+                    this.mailSelected = null;
+                    this.mailDetail = null;
                     this.stopMailPoll();
                 },
 
@@ -9274,7 +9111,7 @@ if (is_file($__plak_connect_file)) {
                 startMailPoll() {
                     this.stopMailPoll();
                     this.mailPoll = setInterval(() => {
-                        if (this.showMail && !this.mailSelected && !this.mailOffline) this.loadMail(true);
+                        if (this.mailAutoRefresh && !this.mailLoading && !this.mailSelected && !this.mailOffline) this.loadMail(true);
                     }, 5000);
                 },
 
@@ -9283,12 +9120,16 @@ if (is_file($__plak_connect_file)) {
                 },
 
                 async loadMail(silent = false) {
+                    if (!this.showMail && this.detailTab !== 'mail') return;
+                    const site = this.mailSiteName;
+                    const search = this.mailSearch;
                     if (!silent) this.mailLoading = true;
                     const res = await this.apiPost('mail_messages', {
                         scope: this.mailScope,
                         site_name: this.mailScope === 'site' ? this.mailSiteName : '',
                         search: this.mailSearch,
                     });
+                    if (site !== this.mailSiteName || search !== this.mailSearch) return;
                     this.mailLoading = false;
                     if (!res.success) {
                         this.mailOffline = !!res.offline;
@@ -9306,6 +9147,7 @@ if (is_file($__plak_connect_file)) {
 
                 async openMessage(id) {
                     this.mailSelected = id;
+                    this.$nextTick(() => document.querySelector('.mail-detail-head button')?.focus());
                     this.mailDetail = null;
                     this.mailDetailError = null;
                     this.mailShowImages = false;
@@ -9324,6 +9166,7 @@ if (is_file($__plak_connect_file)) {
                     this.mailSelected = null;
                     this.mailDetail = null;
                     this.loadMail(true);
+                    this.$nextTick(() => document.querySelector('.mail-controls input')?.focus());
                 },
 
                 // The message body is isolated in a sandboxed iframe. Remote
@@ -9507,13 +9350,6 @@ if (is_file($__plak_connect_file)) {
                     this.theme = this.theme === 'light' ? 'dark' : 'light';
                 },
 
-                toggleAdd() {
-                    this.adding = !this.adding;
-                    if (this.adding) {
-                        this.$nextTick(() => { if (this.$refs.newSiteInput) this.$refs.newSiteInput.focus(); });
-                    }
-                },
-
                 pad2(value) {
                     return String(value).padStart(2, '0');
                 },
@@ -9522,13 +9358,11 @@ if (is_file($__plak_connect_file)) {
                     this.sidebarOpen = false;
                     this.closePalette();
                     const target = view === 'overview' ? '' : '#/' + view;
-                    this.view = view;
                     if ((window.location.hash || '') === target) {
                         this.applyHash();
                     } else {
                         window.location.hash = target;
                     }
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
                 },
 
                 parseViewHash() {
@@ -9554,13 +9388,11 @@ if (is_file($__plak_connect_file)) {
                 },
 
                 startAddSite(isStatic) {
-                    this.view = 'overview';
-                    this.setView('overview');
-                    this.newSite.isStatic = !!isStatic;
-                    if (!isStatic) this.newSite.agent = false;
-                    this.$nextTick(() => {
-                        if (!this.adding) this.toggleAdd();
-                    });
+                    if (!this.newSite.isLoading) {
+                        this.newSite.isStatic = !!isStatic;
+                        this.newSite.agent = false;
+                    }
+                    this.adding = true;
                 },
 
                 newStaticSite() {
@@ -9582,10 +9414,6 @@ if (is_file($__plak_connect_file)) {
                 serviceStatus(name) {
                     if (!this.servicesData || !this.servicesData[name]) return 'unknown';
                     return this.servicesData[name].status || 'unknown';
-                },
-
-                serviceStatusClass(name) {
-                    return this.serviceStatus(name);
                 },
 
                 serviceStatusLabel(name) {
@@ -9692,26 +9520,28 @@ if (is_file($__plak_connect_file)) {
                 },
 
                 handleShortcuts(event) {
-                    if (event.defaultPrevented || event.isComposing || event.altKey) return;
+                    if (event.defaultPrevented || event.isComposing || event.altKey || event.repeat) return;
                     const key = event.key.toLowerCase();
                     const target = event.target;
                     const tag = target && target.tagName;
                     const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (target && target.isContentEditable);
 
-                    if (event.key === 'Escape') {
-                        this.closePalette();
-                        this.shortcutsOpen = false;
-                        if (this.serviceLogs.open) this.closeServiceLogs();
+                    // Native dialogs own Escape and restore focus on close. A
+                    // drawer behind a dialog must not also consume that Escape.
+                    if (target.closest('dialog[open]')) return;
+                    if (key === 'escape') {
                         this.pendingGo = 0;
+                        this.compArm = this.snapArm = this.snapArmDel = null;
+                        if (this.sidebarOpen) this.closeSidebar();
                         return;
                     }
+                    if (this.sidebarOpen || this.moreSite || target.closest('[data-lang-wrap]')?.querySelector('[aria-expanded=true]')) return;
                     if ((event.ctrlKey || event.metaKey) && key === 'k') {
                         event.preventDefault();
                         this.openPalette();
                         return;
                     }
-                    if (event.ctrlKey || event.metaKey || typing) return;
-                    if (this.paletteOpen || this.shortcutsOpen || this.showDbModal || this.showMail || this.showImport || this.serviceLogs.open) return;
+                    if (!this.singleKeys || event.ctrlKey || event.metaKey || typing) return;
 
                     if (key === '/' || key === '?') {
                         event.preventDefault();
@@ -9788,22 +9618,8 @@ if (is_file($__plak_connect_file)) {
                     return out;
                 },
 
-                // Wrap the site name in <span class="host-accent"> so it reads
-                // teal while the .localhost suffix stays dim — matches the
-                // landing-page dashboard mock. Split at the first dot; if
-                // there's none, the whole string is treated as the name.
                 highlightedDomain(domain, query) {
-                    const stripped = String(domain).replace(/^https?:\/\//, '');
-                    const dotIdx = stripped.indexOf('.');
-                    if (dotIdx === -1) return '<span class="host-accent">' + this.highlightMatch(stripped, query) + '</span>';
-                    const name = stripped.slice(0, dotIdx);
-                    const suffix = stripped.slice(dotIdx);
-                    return '<span class="host-accent">' + this.highlightMatch(name, query) + '</span>' + this.highlightMatch(suffix, query);
-                },
-
-                cycleSort() {
-                    const i = this.sortModes.indexOf(this.sort);
-                    this.sort = this.sortModes[(i + 1) % this.sortModes.length];
+                    return this.highlightMatch(String(domain).replace(/^https?:\/\//, ''), query);
                 },
 
                 openSite(site) {
@@ -9811,7 +9627,7 @@ if (is_file($__plak_connect_file)) {
                     // so users can still grab the domain/size text to copy.
                     if (window.getSelection && window.getSelection().toString()) return;
                     // Navigate to the linkable per-site detail view.
-                    window.location.hash = '#/site/' + encodeURIComponent(site.name);
+                    window.location.hash = this.siteHash(site);
                 },
 
                 showSnack(msg, isError = false) {
@@ -9842,6 +9658,10 @@ if (is_file($__plak_connect_file)) {
                         const r = await fetch('api.php?action=list_sites');
                         const data = await r.json();
                         this.sites = data.map(s => ({ ...s, isLoggingIn: false, isPreparingAgent: false }));
+                        if (this.detailSite) {
+                            const updated = this.sites.find(s => s.name === this.detailSite.name);
+                            if (updated) this.detailSite = updated;
+                        }
                     } catch (e) {
                         this.showSnack('Could not fetch sites.', true);
                     } finally {
@@ -9876,11 +9696,13 @@ if (is_file($__plak_connect_file)) {
                             // shows "—" until the next refresh if anything failed.
                             size_bytes: (typeof add.size_bytes === 'number') ? add.size_bytes : null,
                             modified_at: Math.floor(Date.now() / 1000),
+                            agent_ready: agent,
                             isLoggingIn: false,
                         });
                         this.showSnack('Site created.');
                         this.newSite.name = '';
                         this.adding = false;
+                        if (this.view !== 'overview' && this.view !== 'websites') this.setView('overview');
                         this.apiPost('reload_server'); // fire and forget — Caddy reloads in the background
 
                         // Surface a persistent alert so the user can jump
@@ -9916,8 +9738,10 @@ if (is_file($__plak_connect_file)) {
                     this.alerts = this.alerts.filter(a => a.id !== id);
                 },
 
-                async deleteSite(name) {
-                    if (!confirm(window.PlakI18n ? window.PlakI18n.t('Delete :name? This removes its files and database.', { name }) : `Delete ${name}? This removes its files and database.`)) return;
+                deleteSite() {
+                    if (!this.deleteTarget) return;
+                    const name = this.deleteTarget.name;
+                    this.deleteTarget = null;
 
                     // Optimistic: pull from the local list immediately so the UI feels
                     // instant, and enqueue the backend work. processDeleteQueue below
@@ -9926,6 +9750,7 @@ if (is_file($__plak_connect_file)) {
                     const idx = this.sites.findIndex(s => s.name === name);
                     if (idx === -1) return;
                     this.sites.splice(idx, 1);
+                    this.$nextTick(() => this.$refs.filterInput.focus());
                     this.deleteQueue.push(name);
                     this.processDeleteQueue();
                 },
@@ -31692,6 +31517,203 @@ plak_version() {
     fi
 }
 
+deploy_ui_fonts() {
+    local file="$1/plak-fonts.css"
+    cat > "$file.tmp" <<'PLAK_FONTS_EOF' || return 1
+/*
+Copyright 2014 The DM Sans Project Authors (https://github.com/googlefonts/dm-fonts)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+https://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+
+This license is copied below, and is also available with a FAQ at: http://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+*/
+@font-face { font-family: "DM Sans"; font-weight: 100 1000; font-display: swap; src: url("data:font/woff2;base64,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") format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 400; font-display: swap; src: url("data:font/woff2;base64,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") format("woff2"); }
+PLAK_FONTS_EOF
+    mv "$file.tmp" "$file" || return 1
+}
+
 # --- Local i18n Assets ---
 deploy_i18n_assets() {
     local gui_dir="${1:-$GUI_DIR}"
@@ -31712,6 +31734,7 @@ deploy_i18n_assets() {
     "Access points, not only status dots. Adminer, Mailpit and the dashboard are one click away. Start/restart remains in the CLI (": "Puntos de acceso, no solo indicadores de estado. Adminer, Mailpit y el dashboard están a un clic. Iniciar/reiniciar sigue en la CLI (",
     "Across local sites": "En todos los sitios locales",
     "Actions": "Acciones",
+    "Active plugins": "Plugins activos",
     "Active theme · cannot delete": "Tema activo · no se puede eliminar",
     "Active type filter": "Filtro de tipo activo",
     "Add site": "Añadir sitio",
@@ -31722,25 +31745,32 @@ deploy_i18n_assets() {
     "Agent-ready (WP-MCP)": "Listo para agentes (WP-MCP)",
     "Aggregating…": "Agregando…",
     "All": "Todos",
+    "All applications": "Todas las aplicaciones",
     "All due events": "Todos los eventos pendientes",
-    "All local WordPress and static sites.": "Todos los sitios WordPress y estáticos locales.",
+    "All local WordPress and static sites.": "Sitios WordPress y estáticos de este equipo.",
     "All local sites": "Todos los sitios locales",
     "All mail": "Todo el correo",
     "All systems running": "Todo funcionando",
     "Alt text": "Texto alternativo",
     "An error occurred.": "Ocurrió un error.",
     "An unknown error occurred.": "Ocurrió un error desconocido.",
+    "Application": "Aplicación",
     "Apply": "Aplicar",
     "Argument too long.": "El argumento es demasiado largo.",
     "Ask WordPress.org for available updates": "Preguntar a WordPress.org por actualizaciones disponibles",
+    "Auto-refresh": "Actualizar automáticamente",
     "Back": "Volver",
     "Back to dashboard ↗": "Volver al dashboard ↗",
     "Back to sites": "Volver a sitios",
     "Back to the Plak dashboard": "Volver al dashboard de Plak",
+    "Backup file": "Archivo de copia",
     "Backups": "Copias de seguridad",
+    "Breadcrumb": "Ruta",
     "Caddy is serving this dashboard": "Caddy está sirviendo este dashboard",
     "Caddy is serving this page — it's running": "Caddy está sirviendo esta página — está en ejecución",
+    "Caddy, MariaDB and Mailpit running": "Caddy, MariaDB y Mailpit activos",
     "Cancel": "Cancelar",
+    "Captured messages": "Mensajes capturados",
     "Checking services…": "Comprobando servicios…",
     "Choose a backup file.": "Elige un archivo de copia.",
     "Choose a static site to edit": "Elige un sitio estático para editar",
@@ -31748,17 +31778,22 @@ deploy_i18n_assets() {
     "Choose image…": "Elegir imagen…",
     "Clear all (Esc)": "Limpiar todo (Esc)",
     "Clear filter": "Limpiar filtro",
+    "Clear filters": "Limpiar filtros",
     "Click": "Clic",
     "Close": "Cerrar",
     "Close dialog": "Cerrar diálogo",
     "Close image editor": "Cerrar editor de imagen",
     "Close link editor": "Cerrar editor de enlace",
+    "Close navigation": "Cerrar navegación",
     "Code": "Código",
     "Command palette": "Paleta de comandos",
     "Commands": "Comandos",
     "Console": "Consola",
     "Copy": "Copiar",
+    "Copy URL": "Copiar URL",
+    "Copy address": "Copiar dirección",
     "Copy path": "Copiar ruta",
+    "Copy public root": "Copiar raíz pública",
     "Copy site path to clipboard": "Copiar la ruta del sitio al portapapeles",
     "Could not copy link.": "No se pudo copiar el enlace.",
     "Could not copy path.": "No se pudo copiar la ruta.",
@@ -31787,13 +31822,18 @@ deploy_i18n_assets() {
     "Cron event run.": "Evento cron ejecutado.",
     "Cron run failed.": "La ejecución del cron falló.",
     "Cross-origin request blocked.": "Solicitud de otro origen bloqueada.",
+    "Ctrl or ⌘ + K and Esc are always available.": "Ctrl o ⌘ + K y Esc siguen disponibles.",
     "Dashboard": "Dashboard",
     "Dashboard CLI launcher is unavailable. Run plak reload and refresh this page.": "El lanzador de la CLI del dashboard no está disponible. Ejecuta plak reload y refresca esta página.",
     "Data": "Datos",
+    "Data directory": "Carpeta de datos",
     "Database": "Base de datos",
     "Database credentials": "Credenciales de la base de datos",
     "Delete": "Eliminar",
     "Delete :name? This removes its files and database.": "¿Eliminar :name? Esto borra sus archivos y su base de datos.",
+    "Delete :name? This removes its files.": "¿Eliminar :name? Esto borra sus archivos.",
+    "Delete site": "Eliminar sitio",
+    "Delete site…": "Eliminar sitio…",
     "Delete snapshot": "Eliminar copia",
     "Delete this message?": "¿Eliminar este mensaje?",
     "Details": "Detalles",
@@ -31806,19 +31846,27 @@ deploy_i18n_assets() {
     "Download": "Descargar",
     "Download as a full backup": "Descargar como copia completa",
     "Download snapshot": "Descargar copia",
+    "Edit": "Editar",
     "Edit HTML": "Editar HTML",
     "Edit ↵": "Editar ↵",
     "Editor": "Editor",
     "Editor · Plak": "Editor · Plak",
+    "Enable single-character shortcuts and sequences": "Activar atajos de un carácter y secuencias",
     "Enter an image URL or upload a file.": "Introduce una URL de imagen o sube un archivo.",
     "Esc Close": "Esc Cerrar",
     "External": "Externo",
     "Failed to generate login link.": "No se pudo generar el enlace de acceso.",
     "Failed.": "Falló.",
     "File": "Archivo",
+    "Filter by application": "Filtrar por aplicación",
+    "Filter local sites": "Filtrar sitios locales",
+    "Filter local sites…": "Filtrar sitios locales…",
+    "Filter logs": "Filtrar registros",
     "Filter sites": "Filtrar sitios",
     "Filter to WordPress sites": "Filtrar a sitios WordPress",
     "Filter to static sites": "Filtrar a sitios estáticos",
+    "Folder": "Carpeta",
+    "General": "General",
     "Go to": "Ir a",
     "Go to Editor": "Ir al Editor",
     "Go to Overview": "Ir a Resumen",
@@ -31829,8 +31877,10 @@ deploy_i18n_assets() {
     "HTML files": "Archivos HTML",
     "Image": "Imagen",
     "Image URL": "URL de la imagen",
+    "Import": "Importar",
     "Import a backup": "Importar una copia",
     "Import could not start.": "La importación no pudo iniciarse.",
+    "Inbox": "Bandeja",
     "Install WP-MCP and register the site with wp-mcp-cli": "Instala WP-MCP y registra el sitio con wp-mcp-cli",
     "Invalid arguments.": "Argumentos no válidos.",
     "Invalid cron hook.": "Hook de cron no válido.",
@@ -31850,6 +31900,8 @@ deploy_i18n_assets() {
     "Language: Español": "Idioma: Español",
     "Language: Français": "Idioma: Français",
     "Language: Português": "Idioma: Português",
+    "Largest first": "Mayor tamaño",
+    "Latest backups": "Últimas copias",
     "Link": "Enlace",
     "Link URL": "URL del enlace",
     "Link copied.": "Enlace copiado.",
@@ -31857,13 +31909,15 @@ deploy_i18n_assets() {
     "Loading sites…": "Cargando sitios…",
     "Loading static sites": "Cargando sitios estáticos",
     "Loading…": "Cargando…",
+    "Local access": "Acceso local",
     "Local environment": "Entorno local",
     "Local machine": "Máquina local",
-    "Local overview": "Vista local",
+    "Local overview": "Resumen local",
     "Local request metrics from the site access log — not unique visitors or production analytics.": "Métricas de solicitudes locales del log de acceso del sitio — no son visitantes únicos ni analítica de producción.",
     "Local sites": "Sitios locales",
     "Local sites and services": "Sitios y servicios locales",
     "Local workspace": "Espacio local",
+    "Log in": "Entrar",
     "Log reading is unavailable on this PHP build.": "La lectura de registros no está disponible en esta compilación de PHP.",
     "Login link opened in a new tab.": "Enlace de acceso abierto en una pestaña nueva.",
     "Logs": "Registros",
@@ -31873,11 +31927,18 @@ deploy_i18n_assets() {
     "Mailpit is not reachable.": "No se puede acceder a Mailpit.",
     "Mailpit is not reachable. Start it with": "No se puede acceder a Mailpit. Inícialo con",
     "Mailpit keeps up to its configured maximum (default 500 messages).": "Mailpit conserva hasta su máximo configurado (500 mensajes por defecto).",
+    "Main navigation": "Navegación principal",
+    "Manage": "Gestionar",
+    "Manage services from the terminal:": "Gestiona los servicios desde la terminal:",
+    "Message body": "Contenido del mensaje",
     "Message deleted.": "Mensaje eliminado.",
     "Method Not Allowed": "Método no permitido",
     "Minimum level": "Nivel mínimo",
     "Modified": "Modificado",
+    "More actions": "Más acciones",
+    "Most recent": "Más recientes",
     "Move around Plak without lifting your hands from the keyboard.": "Muévete por Plak sin levantar las manos del teclado.",
+    "Move between sites": "Recorrer los sitios",
     "Multisite": "Multisitio",
     "Must-use plugins cannot be deactivated.": "Los plugins must-use no se pueden desactivar.",
     "Name": "Nombre",
@@ -31888,6 +31949,7 @@ deploy_i18n_assets() {
     "No command provided.": "No se proporcionó ningún comando.",
     "No entries.": "No hay entradas.",
     "No log file found for this service yet.": "Aún no se encontró un archivo de registro para este servicio.",
+    "No matches": "Sin coincidencias",
     "No matches for": "Sin coincidencias para",
     "No matching commands": "No hay comandos coincidentes",
     "No messages selected.": "No hay mensajes seleccionados.",
@@ -31904,10 +31966,13 @@ deploy_i18n_assets() {
     "Open": "Abrir",
     "Open Adminer": "Abrir Adminer",
     "Open Mailpit": "Abrir Mailpit",
+    "Open WordPress": "Abrir WordPress",
     "Open cloud panel": "Abrir panel cloud",
     "Open cloud panel ↗": "Abrir panel cloud ↗",
     "Open command palette": "Abrir paleta de comandos",
+    "Open dashboard": "Abrir panel",
     "Open db.plak.localhost": "Abrir db.plak.localhost",
+    "Open editor": "Abrir editor",
     "Open in a new tab": "Abrir en una pestaña nueva",
     "Open mail.plak.localhost": "Abrir mail.plak.localhost",
     "Open navigation": "Abrir navegación",
@@ -31920,19 +31985,24 @@ deploy_i18n_assets() {
     "Plak local": "Plak local",
     "Plak local — sites": "Plak local — sitios",
     "Plak uses these to create new WordPress databases.": "Plak usa estos datos para crear nuevas bases de datos de WordPress.",
-    "Plugins": "Complementos",
+    "Plugins": "Plugins",
+    "Prepare for agents": "Preparar para agentes",
     "Press Esc to clear.": "Pulsa Esc para limpiar.",
     "Preview": "Vista previa",
+    "Public root": "Raíz pública",
+    "Quick actions": "Acciones rápidas",
     "Quick search": "Búsqueda rápida",
     "Read captured mail in the dashboard": "Leer el correo capturado en el dashboard",
     "Reading": "Leyendo",
     "Reading logs…": "Leyendo registros…",
     "Reading the local site folders.": "Leyendo las carpetas locales de sitios.",
     "Recent": "Recientes",
+    "Recent sites": "Sitios recientes",
     "Recently edited": "Editados recientemente",
     "Redo": "Rehacer",
-    "Refresh": "Refrescar",
-    "Refresh info": "Refrescar información",
+    "Refresh": "Actualizar",
+    "Refresh disk sizes": "Actualizar tamaños",
+    "Refresh info": "Actualizar datos",
     "Reload Caddy and the local stack": "Recarga Caddy y el stack local",
     "Reload file": "Recargar archivo",
     "Reload stack": "Recargar stack",
@@ -31950,6 +32020,7 @@ deploy_i18n_assets() {
     "Saved": "Guardado",
     "Saving…": "Guardando…",
     "Search anything...": "Buscar cualquier cosa...",
+    "Search mail": "Buscar correo",
     "Search sites, services and actions": "Buscar sitios, servicios y acciones",
     "Search sites, services and actions...": "Buscar sitios, servicios y acciones...",
     "Search static sites": "Buscar sitios estáticos",
@@ -31958,23 +32029,34 @@ deploy_i18n_assets() {
     "Server reload initiated.": "Recarga del servidor iniciada.",
     "Services": "Servicios",
     "Services unavailable": "Servicios no disponibles",
+    "Shortcuts": "Atajos",
     "Show shortcuts": "Mostrar atajos",
     "Showing the tail of a large log file.": "Mostrando el final de un archivo de registro grande.",
     "Site": "Sitio",
     "Site created.": "Sitio creado.",
     "Site deleted.": "Sitio eliminado.",
+    "Site inbox": "Bandeja del sitio",
     "Site mail": "Correo del sitio",
+    "Site name": "Nombre del sitio",
     "Site not found.": "Sitio no encontrado.",
+    "Site overview": "Resumen del sitio",
     "Site preview": "Vista previa del sitio",
+    "Site section": "Sección del sitio",
+    "Site sections": "Secciones del sitio",
+    "Site type": "Tipo de sitio",
     "Sites": "Sitios",
     "Size": "Tamaño",
+    "Skip to content": "Saltar al contenido",
     "Slowest": "Más lentas",
     "Snapshot deleted.": "Copia eliminada.",
     "Snapshot not found.": "Copia no encontrada.",
     "Snapshots": "Copias de seguridad",
     "Sort by — click to cycle": "Ordenar por — clic para cambiar",
+    "Sort sites": "Ordenar sitios",
     "Sort static sites": "Ordenar sitios estáticos",
     "Stack reload requested.": "Recarga del stack solicitada.",
+    "Static": "Estático",
+    "Static HTML": "HTML estático",
     "Static site not found": "Sitio estático no encontrado",
     "Static · Edit in HTML editor": "Estático · Editar en el editor HTML",
     "Status": "Estado",
@@ -31984,7 +32066,7 @@ deploy_i18n_assets() {
     "Switch to light mode": "Cambiar a modo claro",
     "System": "Sistema",
     "The HTML editor only opens static sites. If this is a WordPress site, use its HTML Editor plugin.": "El editor HTML solo abre sitios estáticos. Si es un sitio WordPress, usa su plugin HTML Editor.",
-    "The local stack running on this machine.": "El stack local que se ejecuta en esta máquina.",
+    "The local stack running on this machine.": "Procesos y herramientas de este equipo.",
     "Themes": "Temas",
     "This answers only on the machine running Plak.": "Esto solo responde en la máquina que ejecuta Plak.",
     "This operation has no network/subsite scope. Use plak wp with explicit --url/--network options. No data was modified.": "Esta operación no tiene alcance de red/sub sitio. Usa plak wp con las opciones --url/--network explícitas. No se modificaron datos.",
@@ -31992,6 +32074,7 @@ deploy_i18n_assets() {
     "Tools": "Herramientas",
     "Top paths": "Rutas principales",
     "Traffic": "Tráfico",
+    "Try another name or application.": "Prueba otro nombre o aplicación.",
     "Try another site name.": "Prueba con otro nombre de sitio.",
     "Type": "Tipo",
     "Undo": "Deshacer",
@@ -32008,21 +32091,33 @@ deploy_i18n_assets() {
     "Upload from computer": "Subir desde el ordenador",
     "Uploaded :path": "Subido :path",
     "Uploading…": "Subiendo…",
+    "Use lowercase letters, numbers and hyphens.": "Usa letras minúsculas, números y guiones.",
     "Users": "Usuarios",
     "Version": "Versión",
+    "View all": "Ver todas",
+    "View all sites": "Ver listado",
+    "View logs": "Ver registros",
     "View mode": "Modo de vista",
+    "View plugins": "Ver plugins",
+    "View traffic": "Ver tráfico",
+    "Visit website": "Visitar sitio web",
     "WP version": "Versión de WP",
     "WP-CLI command": "Comando WP-CLI",
+    "WP-CLI console": "Consola WP-CLI",
     "Web server · PHP": "Servidor web · PHP",
+    "Website": "Sitio web",
     "Websites": "Sitios web",
     "WordPress installation failed — check the logs.": "La instalación de WordPress falló — revisa los registros.",
     "WordPress or static": "WordPress o estático",
     "WordPress sites are not listed here. Use the HTML Editor plugin in wp-admin; this picker only opens static sites.": "Los sitios WordPress no aparecen aquí. Usa el plugin HTML Editor en wp-admin; este selector solo abre sitios estáticos.",
     "WordPress · Open site": "WordPress · Abrir sitio",
     "Your local WordPress and HTML sites, running on this machine.": "Tus sitios WordPress y HTML locales, ejecutándose en esta máquina.",
+    "Your sites and services on this machine.": "Tus sitios y servicios en esta máquina.",
     "access": "acceso",
     "activate": "activar",
+    "active": "Activo",
     "active theme · cannot delete": "tema activo · no se puede eliminar",
+    "active-network": "Activo en la red",
     "agent": "agente",
     "agent ✓": "agente ✓",
     "agent-ready (MCP)": "listo para agentes (MCP)",
@@ -32055,6 +32150,8 @@ deploy_i18n_assets() {
     "filter…": "filtrar…",
     "full": "completa",
     "import": "importar",
+    "in total": "en total",
+    "inactive": "Inactivo",
     "inbox": "bandeja",
     "is ready.": "está listo.",
     "load remote images": "cargar imágenes remotas",
@@ -32063,6 +32160,7 @@ deploy_i18n_assets() {
     "logs": "registros",
     "mail": "correo",
     "max": "máx",
+    "must-use": "Obligatorio",
     "must-use · cannot deactivate": "must-use · no se puede desactivar",
     "new-site-name": "nombre-del-sitio",
     "open Adminer": "abrir Adminer",
@@ -32120,6 +32218,7 @@ deploy_i18n_assets() {
     "Access points, not only status dots. Adminer, Mailpit and the dashboard are one click away. Start/restart remains in the CLI (": "Points d’accès, pas seulement des indicateurs d’état. Adminer, Mailpit et le tableau de bord sont à un clic. Le démarrage/redémarrage reste dans la CLI (",
     "Across local sites": "Sur tous les sites locaux",
     "Actions": "Actions",
+    "Active plugins": "Plugins actifs",
     "Active theme · cannot delete": "Thème actif · suppression impossible",
     "Active type filter": "Filtre de type actif",
     "Add site": "Ajouter un site",
@@ -32130,6 +32229,7 @@ deploy_i18n_assets() {
     "Agent-ready (WP-MCP)": "Prêt pour les agents (WP-MCP)",
     "Aggregating…": "Agrégation…",
     "All": "Tous",
+    "All applications": "Toutes les applications",
     "All due events": "Tous les événements dus",
     "All local WordPress and static sites.": "Tous les sites WordPress et statiques locaux.",
     "All local sites": "Tous les sites locaux",
@@ -32138,17 +32238,23 @@ deploy_i18n_assets() {
     "Alt text": "Texte alternatif",
     "An error occurred.": "Une erreur est survenue.",
     "An unknown error occurred.": "Une erreur inconnue est survenue.",
+    "Application": "Application",
     "Apply": "Appliquer",
     "Argument too long.": "L’argument est trop long.",
     "Ask WordPress.org for available updates": "Demander à WordPress.org les mises à jour disponibles",
+    "Auto-refresh": "Actualisation automatique",
     "Back": "Retour",
     "Back to dashboard ↗": "Retour au tableau de bord ↗",
     "Back to sites": "Retour aux sites",
     "Back to the Plak dashboard": "Retour au tableau de bord Plak",
+    "Backup file": "Fichier de sauvegarde",
     "Backups": "Sauvegardes",
+    "Breadcrumb": "Fil d’Ariane",
     "Caddy is serving this dashboard": "Caddy sert ce tableau de bord",
     "Caddy is serving this page — it's running": "Caddy sert cette page — il est en cours d’exécution",
+    "Caddy, MariaDB and Mailpit running": "Caddy, MariaDB et Mailpit actifs",
     "Cancel": "Annuler",
+    "Captured messages": "Messages capturés",
     "Checking services…": "Vérification des services…",
     "Choose a backup file.": "Choisissez un fichier de sauvegarde.",
     "Choose a static site to edit": "Choisissez un site statique à modifier",
@@ -32156,17 +32262,22 @@ deploy_i18n_assets() {
     "Choose image…": "Choisir une image…",
     "Clear all (Esc)": "Tout effacer (Esc)",
     "Clear filter": "Effacer le filtre",
+    "Clear filters": "Effacer les filtres",
     "Click": "Cliquez",
     "Close": "Fermer",
     "Close dialog": "Fermer la boîte de dialogue",
     "Close image editor": "Fermer l’éditeur d’image",
     "Close link editor": "Fermer l’éditeur de lien",
+    "Close navigation": "Fermer la navigation",
     "Code": "Code",
     "Command palette": "Palette de commandes",
     "Commands": "Commandes",
     "Console": "Console",
     "Copy": "Copier",
+    "Copy URL": "Copier l’URL",
+    "Copy address": "Copier l’adresse",
     "Copy path": "Copier le chemin",
+    "Copy public root": "Copier la racine publique",
     "Copy site path to clipboard": "Copier le chemin du site dans le presse-papiers",
     "Could not copy link.": "Impossible de copier le lien.",
     "Could not copy path.": "Impossible de copier le chemin.",
@@ -32195,13 +32306,18 @@ deploy_i18n_assets() {
     "Cron event run.": "Événement cron exécuté.",
     "Cron run failed.": "L’exécution du cron a échoué.",
     "Cross-origin request blocked.": "Requête cross-origin bloquée.",
+    "Ctrl or ⌘ + K and Esc are always available.": "Ctrl ou ⌘ + K et Échap restent disponibles.",
     "Dashboard": "Tableau de bord",
     "Dashboard CLI launcher is unavailable. Run plak reload and refresh this page.": "Le lanceur CLI du tableau de bord est indisponible. Exécutez plak reload et actualisez cette page.",
     "Data": "Données",
+    "Data directory": "Dossier de données",
     "Database": "Base de données",
     "Database credentials": "Identifiants de la base de données",
     "Delete": "Supprimer",
     "Delete :name? This removes its files and database.": "Supprimer :name ? Cela supprime ses fichiers et sa base de données.",
+    "Delete :name? This removes its files.": "Supprimer :name ? Ses fichiers seront supprimés.",
+    "Delete site": "Supprimer le site",
+    "Delete site…": "Supprimer le site…",
     "Delete snapshot": "Supprimer la sauvegarde",
     "Delete this message?": "Supprimer ce message ?",
     "Details": "Détails",
@@ -32214,19 +32330,27 @@ deploy_i18n_assets() {
     "Download": "Télécharger",
     "Download as a full backup": "Télécharger comme sauvegarde complète",
     "Download snapshot": "Télécharger la sauvegarde",
+    "Edit": "Modifier",
     "Edit HTML": "Modifier le HTML",
     "Edit ↵": "Modifier ↵",
     "Editor": "Éditeur",
     "Editor · Plak": "Éditeur · Plak",
+    "Enable single-character shortcuts and sequences": "Activer les raccourcis à un caractère et les séquences",
     "Enter an image URL or upload a file.": "Saisissez une URL d’image ou téléversez un fichier.",
     "Esc Close": "Esc Fermer",
     "External": "Externe",
     "Failed to generate login link.": "Impossible de générer le lien de connexion.",
     "Failed.": "Échec.",
     "File": "Fichier",
+    "Filter by application": "Filtrer par application",
+    "Filter local sites": "Filtrer les sites locaux",
+    "Filter local sites…": "Filtrer les sites locaux…",
+    "Filter logs": "Filtrer les journaux",
     "Filter sites": "Filtrer les sites",
     "Filter to WordPress sites": "Filtrer les sites WordPress",
     "Filter to static sites": "Filtrer les sites statiques",
+    "Folder": "Dossier",
+    "General": "Général",
     "Go to": "Aller à",
     "Go to Editor": "Aller à l’Éditeur",
     "Go to Overview": "Aller à Aperçu",
@@ -32237,8 +32361,10 @@ deploy_i18n_assets() {
     "HTML files": "Fichiers HTML",
     "Image": "Image",
     "Image URL": "URL de l’image",
+    "Import": "Importer",
     "Import a backup": "Importer une sauvegarde",
     "Import could not start.": "L’importation n’a pas pu démarrer.",
+    "Inbox": "Boîte de réception",
     "Install WP-MCP and register the site with wp-mcp-cli": "Installez WP-MCP et enregistrez le site avec wp-mcp-cli",
     "Invalid arguments.": "Arguments invalides.",
     "Invalid cron hook.": "Hook cron invalide.",
@@ -32258,6 +32384,8 @@ deploy_i18n_assets() {
     "Language: Español": "Langue : Español",
     "Language: Français": "Langue : Français",
     "Language: Português": "Langue : Português",
+    "Largest first": "Plus volumineux",
+    "Latest backups": "Dernières sauvegardes",
     "Link": "Lien",
     "Link URL": "URL du lien",
     "Link copied.": "Lien copié.",
@@ -32265,13 +32393,15 @@ deploy_i18n_assets() {
     "Loading sites…": "Chargement des sites…",
     "Loading static sites": "Chargement des sites statiques",
     "Loading…": "Chargement…",
+    "Local access": "Accès local",
     "Local environment": "Environnement local",
     "Local machine": "Machine locale",
-    "Local overview": "Vue locale",
+    "Local overview": "Aperçu local",
     "Local request metrics from the site access log — not unique visitors or production analytics.": "Métriques de requêtes locales issues du journal d’accès du site — pas des visiteurs uniques ni de l’analytique de production.",
     "Local sites": "Sites locaux",
     "Local sites and services": "Sites et services locaux",
     "Local workspace": "Espace local",
+    "Log in": "Connexion",
     "Log reading is unavailable on this PHP build.": "La lecture des journaux n’est pas disponible dans cette version de PHP.",
     "Login link opened in a new tab.": "Lien de connexion ouvert dans un nouvel onglet.",
     "Logs": "Journaux",
@@ -32281,11 +32411,18 @@ deploy_i18n_assets() {
     "Mailpit is not reachable.": "Mailpit est inaccessible.",
     "Mailpit is not reachable. Start it with": "Mailpit est inaccessible. Démarrez-le avec",
     "Mailpit keeps up to its configured maximum (default 500 messages).": "Mailpit conserve jusqu’à son maximum configuré (500 messages par défaut).",
+    "Main navigation": "Navigation principale",
+    "Manage": "Gérer",
+    "Manage services from the terminal:": "Gérez les services depuis le terminal :",
+    "Message body": "Contenu du message",
     "Message deleted.": "Message supprimé.",
     "Method Not Allowed": "Méthode non autorisée",
     "Minimum level": "Niveau minimum",
     "Modified": "Modifié",
+    "More actions": "Plus d’actions",
+    "Most recent": "Plus récents",
     "Move around Plak without lifting your hands from the keyboard.": "Parcourez Plak sans quitter le clavier.",
+    "Move between sites": "Parcourir les sites",
     "Multisite": "Multisite",
     "Must-use plugins cannot be deactivated.": "Les extensions must-use ne peuvent pas être désactivées.",
     "Name": "Nom",
@@ -32296,6 +32433,7 @@ deploy_i18n_assets() {
     "No command provided.": "Aucune commande fournie.",
     "No entries.": "Aucune entrée.",
     "No log file found for this service yet.": "Aucun fichier journal trouvé pour ce service.",
+    "No matches": "Aucun résultat",
     "No matches for": "Aucun résultat pour",
     "No matching commands": "Aucune commande correspondante",
     "No messages selected.": "Aucun message sélectionné.",
@@ -32312,10 +32450,13 @@ deploy_i18n_assets() {
     "Open": "Ouvrir",
     "Open Adminer": "Ouvrir Adminer",
     "Open Mailpit": "Ouvrir Mailpit",
+    "Open WordPress": "Ouvrir WordPress",
     "Open cloud panel": "Ouvrir le panneau cloud",
     "Open cloud panel ↗": "Ouvrir le panneau cloud ↗",
     "Open command palette": "Ouvrir la palette de commandes",
+    "Open dashboard": "Ouvrir le panneau",
     "Open db.plak.localhost": "Ouvrir db.plak.localhost",
+    "Open editor": "Ouvrir l’éditeur",
     "Open in a new tab": "Ouvrir dans un nouvel onglet",
     "Open mail.plak.localhost": "Ouvrir mail.plak.localhost",
     "Open navigation": "Ouvrir la navigation",
@@ -32329,18 +32470,23 @@ deploy_i18n_assets() {
     "Plak local — sites": "Plak local — sites",
     "Plak uses these to create new WordPress databases.": "Plak utilise ces informations pour créer de nouvelles bases de données WordPress.",
     "Plugins": "Plugins",
+    "Prepare for agents": "Préparer pour les agents",
     "Press Esc to clear.": "Appuyez sur Esc pour effacer.",
     "Preview": "Aperçu",
+    "Public root": "Racine publique",
+    "Quick actions": "Actions rapides",
     "Quick search": "Recherche rapide",
     "Read captured mail in the dashboard": "Lire le courrier capturé dans le tableau de bord",
     "Reading": "Lecture",
     "Reading logs…": "Lecture des journaux…",
     "Reading the local site folders.": "Lecture des dossiers de sites locaux.",
     "Recent": "Récents",
+    "Recent sites": "Sites récents",
     "Recently edited": "Modifiés récemment",
     "Redo": "Rétablir",
-    "Refresh": "Rafraîchir",
-    "Refresh info": "Rafraîchir les informations",
+    "Refresh": "Actualiser",
+    "Refresh disk sizes": "Actualiser les tailles",
+    "Refresh info": "Actualiser les données",
     "Reload Caddy and the local stack": "Rechargez Caddy et la stack locale",
     "Reload file": "Recharger le fichier",
     "Reload stack": "Recharger la stack",
@@ -32358,6 +32504,7 @@ deploy_i18n_assets() {
     "Saved": "Enregistré",
     "Saving…": "Enregistrement…",
     "Search anything...": "Rechercher...",
+    "Search mail": "Rechercher des messages",
     "Search sites, services and actions": "Rechercher des sites, services et actions",
     "Search sites, services and actions...": "Rechercher des sites, services et actions...",
     "Search static sites": "Rechercher des sites statiques",
@@ -32366,23 +32513,34 @@ deploy_i18n_assets() {
     "Server reload initiated.": "Rechargement du serveur lancé.",
     "Services": "Services",
     "Services unavailable": "Services indisponibles",
+    "Shortcuts": "Raccourcis",
     "Show shortcuts": "Afficher les raccourcis",
     "Showing the tail of a large log file.": "Affichage de la fin d’un fichier journal volumineux.",
     "Site": "Site",
     "Site created.": "Site créé.",
     "Site deleted.": "Site supprimé.",
+    "Site inbox": "Boîte de réception du site",
     "Site mail": "Courrier du site",
+    "Site name": "Nom du site",
     "Site not found.": "Site introuvable.",
+    "Site overview": "Aperçu du site",
     "Site preview": "Aperçu du site",
+    "Site section": "Section du site",
+    "Site sections": "Sections du site",
+    "Site type": "Type de site",
     "Sites": "Sites",
     "Size": "Taille",
+    "Skip to content": "Aller au contenu",
     "Slowest": "Les plus lentes",
     "Snapshot deleted.": "Sauvegarde supprimée.",
     "Snapshot not found.": "Sauvegarde introuvable.",
     "Snapshots": "Sauvegardes",
     "Sort by — click to cycle": "Trier par — cliquez pour changer",
+    "Sort sites": "Trier les sites",
     "Sort static sites": "Trier les sites statiques",
     "Stack reload requested.": "Rechargement de la stack demandé.",
+    "Static": "Statique",
+    "Static HTML": "HTML statique",
     "Static site not found": "Site statique introuvable",
     "Static · Edit in HTML editor": "Statique · Modifier dans l’éditeur HTML",
     "Status": "Statut",
@@ -32392,7 +32550,7 @@ deploy_i18n_assets() {
     "Switch to light mode": "Passer en mode clair",
     "System": "Système",
     "The HTML editor only opens static sites. If this is a WordPress site, use its HTML Editor plugin.": "L’éditeur HTML n’ouvre que les sites statiques. S’il s’agit d’un site WordPress, utilisez son extension HTML Editor.",
-    "The local stack running on this machine.": "La stack locale exécutée sur cette machine.",
+    "The local stack running on this machine.": "Processus et outils de cette machine.",
     "Themes": "Thèmes",
     "This answers only on the machine running Plak.": "Cela ne répond que sur la machine qui exécute Plak.",
     "This operation has no network/subsite scope. Use plak wp with explicit --url/--network options. No data was modified.": "Cette opération n’a pas de portée réseau/sous-site. Utilisez plak wp avec les options --url/--network explicites. Aucune donnée n’a été modifiée.",
@@ -32400,6 +32558,7 @@ deploy_i18n_assets() {
     "Tools": "Outils",
     "Top paths": "Chemins principaux",
     "Traffic": "Trafic",
+    "Try another name or application.": "Essayez un autre nom ou une autre application.",
     "Try another site name.": "Essayez un autre nom de site.",
     "Type": "Type",
     "Undo": "Annuler",
@@ -32416,21 +32575,33 @@ deploy_i18n_assets() {
     "Upload from computer": "Importer depuis l’ordinateur",
     "Uploaded :path": "Téléversé :path",
     "Uploading…": "Téléversement…",
+    "Use lowercase letters, numbers and hyphens.": "Utilisez des minuscules, des chiffres et des tirets.",
     "Users": "Utilisateurs",
     "Version": "Version",
+    "View all": "Tout voir",
+    "View all sites": "Voir la liste",
+    "View logs": "Voir les journaux",
     "View mode": "Mode d’affichage",
+    "View plugins": "Voir les plugins",
+    "View traffic": "Voir le trafic",
+    "Visit website": "Visiter le site",
     "WP version": "Version de WP",
     "WP-CLI command": "Commande WP-CLI",
+    "WP-CLI console": "Console WP-CLI",
     "Web server · PHP": "Serveur web · PHP",
+    "Website": "Site web",
     "Websites": "Sites web",
     "WordPress installation failed — check the logs.": "L’installation de WordPress a échoué — consultez les journaux.",
     "WordPress or static": "WordPress ou statique",
     "WordPress sites are not listed here. Use the HTML Editor plugin in wp-admin; this picker only opens static sites.": "Les sites WordPress ne figurent pas ici. Utilisez l’extension HTML Editor dans wp-admin ; ce sélecteur n’ouvre que les sites statiques.",
     "WordPress · Open site": "WordPress · Ouvrir le site",
     "Your local WordPress and HTML sites, running on this machine.": "Vos sites WordPress et HTML locaux, exécutés sur cette machine.",
+    "Your sites and services on this machine.": "Vos sites et services sur cette machine.",
     "access": "accès",
     "activate": "activer",
+    "active": "Actif",
     "active theme · cannot delete": "thème actif · suppression impossible",
+    "active-network": "Actif sur le réseau",
     "agent": "agent",
     "agent ✓": "agent ✓",
     "agent-ready (MCP)": "prêt pour les agents (MCP)",
@@ -32463,6 +32634,8 @@ deploy_i18n_assets() {
     "filter…": "filtrer…",
     "full": "complète",
     "import": "importer",
+    "in total": "au total",
+    "inactive": "Inactif",
     "inbox": "boîte",
     "is ready.": "est prêt.",
     "load remote images": "charger les images distantes",
@@ -32471,6 +32644,7 @@ deploy_i18n_assets() {
     "logs": "journaux",
     "mail": "courrier",
     "max": "max",
+    "must-use": "Obligatoire",
     "must-use · cannot deactivate": "must-use · désactivation impossible",
     "new-site-name": "nom-du-site",
     "open Adminer": "ouvrir Adminer",
@@ -32528,6 +32702,7 @@ deploy_i18n_assets() {
     "Access points, not only status dots. Adminer, Mailpit and the dashboard are one click away. Start/restart remains in the CLI (": "Pontos de acesso, não apenas indicadores de status. Adminer, Mailpit e o painel estão a um clique. Iniciar/reiniciar continua na CLI (",
     "Across local sites": "Em todos os sites locais",
     "Actions": "Ações",
+    "Active plugins": "Plug-ins ativos",
     "Active theme · cannot delete": "Tema ativo · não é possível excluir",
     "Active type filter": "Filtro de tipo ativo",
     "Add site": "Adicionar site",
@@ -32538,6 +32713,7 @@ deploy_i18n_assets() {
     "Agent-ready (WP-MCP)": "Pronto para agentes (WP-MCP)",
     "Aggregating…": "Agregando…",
     "All": "Todos",
+    "All applications": "Todos os aplicativos",
     "All due events": "Todos os eventos pendentes",
     "All local WordPress and static sites.": "Todos os sites WordPress e estáticos locais.",
     "All local sites": "Todos os sites locais",
@@ -32546,17 +32722,23 @@ deploy_i18n_assets() {
     "Alt text": "Texto alternativo",
     "An error occurred.": "Ocorreu um erro.",
     "An unknown error occurred.": "Ocorreu um erro desconhecido.",
+    "Application": "Aplicativo",
     "Apply": "Aplicar",
     "Argument too long.": "O argumento é muito longo.",
     "Ask WordPress.org for available updates": "Perguntar ao WordPress.org por atualizações disponíveis",
+    "Auto-refresh": "Atualizar automaticamente",
     "Back": "Voltar",
     "Back to dashboard ↗": "Voltar ao painel ↗",
     "Back to sites": "Voltar para sites",
     "Back to the Plak dashboard": "Voltar ao painel do Plak",
+    "Backup file": "Arquivo de backup",
     "Backups": "Backups",
+    "Breadcrumb": "Caminho",
     "Caddy is serving this dashboard": "O Caddy está servindo este painel",
     "Caddy is serving this page — it's running": "O Caddy está servindo esta página — está em execução",
+    "Caddy, MariaDB and Mailpit running": "Caddy, MariaDB e Mailpit em execução",
     "Cancel": "Cancelar",
+    "Captured messages": "Mensagens capturadas",
     "Checking services…": "Verificando serviços…",
     "Choose a backup file.": "Escolha um arquivo de backup.",
     "Choose a static site to edit": "Escolha um site estático para editar",
@@ -32564,17 +32746,22 @@ deploy_i18n_assets() {
     "Choose image…": "Escolher imagem…",
     "Clear all (Esc)": "Limpar tudo (Esc)",
     "Clear filter": "Limpar filtro",
+    "Clear filters": "Limpar filtros",
     "Click": "Clique",
     "Close": "Fechar",
     "Close dialog": "Fechar diálogo",
     "Close image editor": "Fechar editor de imagem",
     "Close link editor": "Fechar editor de link",
+    "Close navigation": "Fechar navegação",
     "Code": "Código",
     "Command palette": "Paleta de comandos",
     "Commands": "Comandos",
     "Console": "Console",
     "Copy": "Copiar",
+    "Copy URL": "Copiar URL",
+    "Copy address": "Copiar endereço",
     "Copy path": "Copiar caminho",
+    "Copy public root": "Copiar raiz pública",
     "Copy site path to clipboard": "Copiar o caminho do site para a área de transferência",
     "Could not copy link.": "Não foi possível copiar o link.",
     "Could not copy path.": "Não foi possível copiar o caminho.",
@@ -32603,13 +32790,18 @@ deploy_i18n_assets() {
     "Cron event run.": "Evento cron executado.",
     "Cron run failed.": "A execução do cron falhou.",
     "Cross-origin request blocked.": "Solicitação de outra origem bloqueada.",
+    "Ctrl or ⌘ + K and Esc are always available.": "Ctrl ou ⌘ + K e Esc continuam disponíveis.",
     "Dashboard": "Painel",
     "Dashboard CLI launcher is unavailable. Run plak reload and refresh this page.": "O launcher da CLI do painel não está disponível. Execute plak reload e atualize esta página.",
     "Data": "Dados",
+    "Data directory": "Pasta de dados",
     "Database": "Banco de dados",
     "Database credentials": "Credenciais do banco de dados",
     "Delete": "Excluir",
     "Delete :name? This removes its files and database.": "Excluir :name? Isso remove os arquivos e o banco de dados.",
+    "Delete :name? This removes its files.": "Excluir :name? Isso remove os arquivos do site.",
+    "Delete site": "Excluir site",
+    "Delete site…": "Excluir site…",
     "Delete snapshot": "Excluir backup",
     "Delete this message?": "Excluir esta mensagem?",
     "Details": "Detalhes",
@@ -32622,19 +32814,27 @@ deploy_i18n_assets() {
     "Download": "Baixar",
     "Download as a full backup": "Baixar como backup completo",
     "Download snapshot": "Baixar backup",
+    "Edit": "Editar",
     "Edit HTML": "Editar HTML",
     "Edit ↵": "Editar ↵",
     "Editor": "Editor",
     "Editor · Plak": "Editor · Plak",
+    "Enable single-character shortcuts and sequences": "Ativar atalhos de um caractere e sequências",
     "Enter an image URL or upload a file.": "Insira uma URL de imagem ou envie um arquivo.",
     "Esc Close": "Esc Fechar",
     "External": "Externo",
     "Failed to generate login link.": "Falha ao gerar o link de acesso.",
     "Failed.": "Falhou.",
     "File": "Arquivo",
+    "Filter by application": "Filtrar por aplicativo",
+    "Filter local sites": "Filtrar sites locais",
+    "Filter local sites…": "Filtrar sites locais…",
+    "Filter logs": "Filtrar logs",
     "Filter sites": "Filtrar sites",
     "Filter to WordPress sites": "Filtrar sites WordPress",
     "Filter to static sites": "Filtrar sites estáticos",
+    "Folder": "Pasta",
+    "General": "Geral",
     "Go to": "Ir para",
     "Go to Editor": "Ir para o Editor",
     "Go to Overview": "Ir para Visão geral",
@@ -32645,8 +32845,10 @@ deploy_i18n_assets() {
     "HTML files": "Arquivos HTML",
     "Image": "Imagem",
     "Image URL": "URL da imagem",
+    "Import": "Importar",
     "Import a backup": "Importar um backup",
     "Import could not start.": "A importação não pôde iniciar.",
+    "Inbox": "Caixa de entrada",
     "Install WP-MCP and register the site with wp-mcp-cli": "Instale o WP-MCP e registre o site com wp-mcp-cli",
     "Invalid arguments.": "Argumentos inválidos.",
     "Invalid cron hook.": "Hook de cron inválido.",
@@ -32666,6 +32868,8 @@ deploy_i18n_assets() {
     "Language: Español": "Idioma: Español",
     "Language: Français": "Idioma: Français",
     "Language: Português": "Idioma: Português",
+    "Largest first": "Maior tamanho",
+    "Latest backups": "Backups recentes",
     "Link": "Link",
     "Link URL": "URL do link",
     "Link copied.": "Link copiado.",
@@ -32673,13 +32877,15 @@ deploy_i18n_assets() {
     "Loading sites…": "Carregando sites…",
     "Loading static sites": "Carregando sites estáticos",
     "Loading…": "Carregando…",
+    "Local access": "Acesso local",
     "Local environment": "Ambiente local",
     "Local machine": "Máquina local",
-    "Local overview": "Visão local",
+    "Local overview": "Visão geral local",
     "Local request metrics from the site access log — not unique visitors or production analytics.": "Métricas de solicitações locais do log de acesso do site — não são visitantes únicos nem análise de produção.",
     "Local sites": "Sites locais",
     "Local sites and services": "Sites e serviços locais",
     "Local workspace": "Espaço local",
+    "Log in": "Entrar",
     "Log reading is unavailable on this PHP build.": "A leitura de logs não está disponível nesta compilação do PHP.",
     "Login link opened in a new tab.": "Link de acesso aberto em uma nova aba.",
     "Logs": "Logs",
@@ -32689,11 +32895,18 @@ deploy_i18n_assets() {
     "Mailpit is not reachable.": "Não é possível acessar o Mailpit.",
     "Mailpit is not reachable. Start it with": "Não é possível acessar o Mailpit. Inicie-o com",
     "Mailpit keeps up to its configured maximum (default 500 messages).": "O Mailpit mantém até o máximo configurado (500 mensagens por padrão).",
+    "Main navigation": "Navegação principal",
+    "Manage": "Gerenciar",
+    "Manage services from the terminal:": "Gerencie os serviços pelo terminal:",
+    "Message body": "Conteúdo da mensagem",
     "Message deleted.": "Mensagem excluída.",
     "Method Not Allowed": "Método não permitido",
     "Minimum level": "Nível mínimo",
     "Modified": "Modificado",
+    "More actions": "Mais ações",
+    "Most recent": "Mais recentes",
     "Move around Plak without lifting your hands from the keyboard.": "Navegue pelo Plak sem tirar as mãos do teclado.",
+    "Move between sites": "Navegar pelos sites",
     "Multisite": "Multissite",
     "Must-use plugins cannot be deactivated.": "Plug-ins must-use não podem ser desativados.",
     "Name": "Nome",
@@ -32704,6 +32917,7 @@ deploy_i18n_assets() {
     "No command provided.": "Nenhum comando fornecido.",
     "No entries.": "Nenhuma entrada.",
     "No log file found for this service yet.": "Ainda não foi encontrado um arquivo de log para este serviço.",
+    "No matches": "Nenhum resultado",
     "No matches for": "Sem resultados para",
     "No matching commands": "Nenhum comando correspondente",
     "No messages selected.": "Nenhuma mensagem selecionada.",
@@ -32720,10 +32934,13 @@ deploy_i18n_assets() {
     "Open": "Abrir",
     "Open Adminer": "Abrir Adminer",
     "Open Mailpit": "Abrir Mailpit",
+    "Open WordPress": "Abrir WordPress",
     "Open cloud panel": "Abrir painel cloud",
     "Open cloud panel ↗": "Abrir painel cloud ↗",
     "Open command palette": "Abrir paleta de comandos",
+    "Open dashboard": "Abrir painel",
     "Open db.plak.localhost": "Abrir db.plak.localhost",
+    "Open editor": "Abrir editor",
     "Open in a new tab": "Abrir em uma nova aba",
     "Open mail.plak.localhost": "Abrir mail.plak.localhost",
     "Open navigation": "Abrir navegação",
@@ -32737,17 +32954,22 @@ deploy_i18n_assets() {
     "Plak local — sites": "Plak local — sites",
     "Plak uses these to create new WordPress databases.": "O Plak usa estes dados para criar novos bancos de dados WordPress.",
     "Plugins": "Plug-ins",
+    "Prepare for agents": "Preparar para agentes",
     "Press Esc to clear.": "Pressione Esc para limpar.",
     "Preview": "Pré-visualização",
+    "Public root": "Raiz pública",
+    "Quick actions": "Ações rápidas",
     "Quick search": "Pesquisa rápida",
     "Read captured mail in the dashboard": "Ler o correio capturado no painel",
     "Reading": "Lendo",
     "Reading logs…": "Lendo logs…",
     "Reading the local site folders.": "Lendo as pastas locais de sites.",
     "Recent": "Recentes",
+    "Recent sites": "Sites recentes",
     "Recently edited": "Editados recentemente",
     "Redo": "Refazer",
     "Refresh": "Atualizar",
+    "Refresh disk sizes": "Atualizar tamanhos",
     "Refresh info": "Atualizar informações",
     "Reload Caddy and the local stack": "Recarregue o Caddy e a stack local",
     "Reload file": "Recarregar arquivo",
@@ -32766,6 +32988,7 @@ deploy_i18n_assets() {
     "Saved": "Salvo",
     "Saving…": "Salvando…",
     "Search anything...": "Pesquisar qualquer coisa...",
+    "Search mail": "Pesquisar e-mails",
     "Search sites, services and actions": "Pesquisar sites, serviços e ações",
     "Search sites, services and actions...": "Pesquisar sites, serviços e ações...",
     "Search static sites": "Pesquisar sites estáticos",
@@ -32774,23 +32997,34 @@ deploy_i18n_assets() {
     "Server reload initiated.": "Recarga do servidor iniciada.",
     "Services": "Serviços",
     "Services unavailable": "Serviços indisponíveis",
+    "Shortcuts": "Atalhos",
     "Show shortcuts": "Mostrar atalhos",
     "Showing the tail of a large log file.": "Mostrando o final de um arquivo de log grande.",
     "Site": "Site",
     "Site created.": "Site criado.",
     "Site deleted.": "Site excluído.",
+    "Site inbox": "Caixa de entrada do site",
     "Site mail": "Correio do site",
+    "Site name": "Nome do site",
     "Site not found.": "Site não encontrado.",
+    "Site overview": "Visão geral do site",
     "Site preview": "Pré-visualização do site",
+    "Site section": "Seção do site",
+    "Site sections": "Seções do site",
+    "Site type": "Tipo de site",
     "Sites": "Sites",
     "Size": "Tamanho",
+    "Skip to content": "Pular para o conteúdo",
     "Slowest": "Mais lentas",
     "Snapshot deleted.": "Backup excluído.",
     "Snapshot not found.": "Backup não encontrado.",
     "Snapshots": "Backups",
     "Sort by — click to cycle": "Ordenar por — clique para alternar",
+    "Sort sites": "Ordenar sites",
     "Sort static sites": "Ordenar sites estáticos",
     "Stack reload requested.": "Recarga da stack solicitada.",
+    "Static": "Estático",
+    "Static HTML": "HTML estático",
     "Static site not found": "Site estático não encontrado",
     "Static · Edit in HTML editor": "Estático · Editar no editor HTML",
     "Status": "Status",
@@ -32800,7 +33034,7 @@ deploy_i18n_assets() {
     "Switch to light mode": "Mudar para modo claro",
     "System": "Sistema",
     "The HTML editor only opens static sites. If this is a WordPress site, use its HTML Editor plugin.": "O editor HTML abre apenas sites estáticos. Se for um site WordPress, use o plugin HTML Editor.",
-    "The local stack running on this machine.": "A stack local em execução nesta máquina.",
+    "The local stack running on this machine.": "Processos e ferramentas desta máquina.",
     "Themes": "Temas",
     "This answers only on the machine running Plak.": "Isto responde apenas na máquina que executa o Plak.",
     "This operation has no network/subsite scope. Use plak wp with explicit --url/--network options. No data was modified.": "Esta operação não tem escopo de rede/subsite. Use plak wp com as opções --url/--network explícitas. Nenhum dado foi modificado.",
@@ -32808,6 +33042,7 @@ deploy_i18n_assets() {
     "Tools": "Ferramentas",
     "Top paths": "Caminhos principais",
     "Traffic": "Tráfego",
+    "Try another name or application.": "Tente outro nome ou aplicativo.",
     "Try another site name.": "Tente outro nome de site.",
     "Type": "Tipo",
     "Undo": "Desfazer",
@@ -32824,21 +33059,33 @@ deploy_i18n_assets() {
     "Upload from computer": "Enviar do computador",
     "Uploaded :path": "Enviado :path",
     "Uploading…": "Enviando…",
+    "Use lowercase letters, numbers and hyphens.": "Use letras minúsculas, números e hífens.",
     "Users": "Usuários",
     "Version": "Versão",
+    "View all": "Ver todos",
+    "View all sites": "Ver todos os sites",
+    "View logs": "Ver logs",
     "View mode": "Modo de visualização",
+    "View plugins": "Ver plug-ins",
+    "View traffic": "Ver tráfego",
+    "Visit website": "Visitar site",
     "WP version": "Versão do WP",
     "WP-CLI command": "Comando WP-CLI",
+    "WP-CLI console": "Console WP-CLI",
     "Web server · PHP": "Servidor web · PHP",
+    "Website": "Site",
     "Websites": "Sites",
     "WordPress installation failed — check the logs.": "A instalação do WordPress falhou — verifique os logs.",
     "WordPress or static": "WordPress ou estático",
     "WordPress sites are not listed here. Use the HTML Editor plugin in wp-admin; this picker only opens static sites.": "Os sites WordPress não aparecem aqui. Use o plugin HTML Editor no wp-admin; este seletor abre apenas sites estáticos.",
     "WordPress · Open site": "WordPress · Abrir site",
     "Your local WordPress and HTML sites, running on this machine.": "Seus sites WordPress e HTML locais, rodando nesta máquina.",
+    "Your sites and services on this machine.": "Seus sites e serviços nesta máquina.",
     "access": "acesso",
     "activate": "ativar",
+    "active": "Ativo",
     "active theme · cannot delete": "tema ativo · não é possível excluir",
+    "active-network": "Ativo na rede",
     "agent": "agente",
     "agent ✓": "agente ✓",
     "agent-ready (MCP)": "pronto para agentes (MCP)",
@@ -32871,6 +33118,8 @@ deploy_i18n_assets() {
     "filter…": "filtrar…",
     "full": "completo",
     "import": "importar",
+    "in total": "no total",
+    "inactive": "Inativo",
     "inbox": "caixa de entrada",
     "is ready.": "está pronto.",
     "load remote images": "carregar imagens remotas",
@@ -32879,6 +33128,7 @@ deploy_i18n_assets() {
     "logs": "logs",
     "mail": "correio",
     "max": "máx",
+    "must-use": "Obrigatório",
     "must-use · cannot deactivate": "must-use · não é possível desativar",
     "new-site-name": "nome-do-site",
     "open Adminer": "abrir Adminer",
@@ -33232,7 +33482,7 @@ PLAK_I18N_DICT_EOF
     for (var j = 0; j < options.length; j++) {
       var active = options[j].getAttribute('data-lang-option') === current;
       options[j].classList.toggle('active', active);
-      options[j].setAttribute('aria-selected', active ? 'true' : 'false');
+      options[j].setAttribute('aria-pressed', active ? 'true' : 'false');
       var check = options[j].querySelector('.lang-check');
       if (check) check.style.visibility = active ? 'visible' : 'hidden';
     }
@@ -33281,6 +33531,13 @@ PLAK_I18N_DICT_EOF
         var opening = menu.hidden;
         menu.hidden = !opening;
         this.setAttribute('aria-expanded', opening ? 'true' : 'false');
+        if (opening) menu.querySelector('[aria-pressed="true"]').focus();
+      });
+      var wrap = toggles[i].closest('[data-lang-wrap]') || toggles[i].parentElement;
+      wrap.addEventListener('focusout', function (event) {
+        if (this.contains(event.relatedTarget)) return;
+        this.querySelector('[data-lang-menu]').hidden = true;
+        this.querySelector('[data-lang-toggle]').setAttribute('aria-expanded', 'false');
       });
     }
     var options = document.querySelectorAll('[data-lang-option]');
@@ -33293,7 +33550,10 @@ PLAK_I18N_DICT_EOF
         var toggle = wrap && wrap.querySelector('[data-lang-toggle]');
         var menu = wrap && wrap.querySelector('[data-lang-menu]');
         if (menu) menu.hidden = true;
-        if (toggle) toggle.setAttribute('aria-expanded', 'false');
+        if (toggle) {
+          toggle.setAttribute('aria-expanded', 'false');
+          toggle.focus();
+        }
       });
     }
     var selects = document.querySelectorAll('[data-lang-select]');
@@ -33318,10 +33578,11 @@ PLAK_I18N_DICT_EOF
       });
       document.addEventListener('keydown', function (event) {
         if (event.key !== 'Escape') return;
-        var menus = document.querySelectorAll('[data-lang-menu]');
-        for (var i = 0; i < menus.length; i++) menus[i].hidden = true;
-        var toggles = document.querySelectorAll('[data-lang-toggle]');
-        for (var j = 0; j < toggles.length; j++) toggles[j].setAttribute('aria-expanded', 'false');
+        var toggle = document.querySelector('[data-lang-toggle][aria-expanded="true"]');
+        if (!toggle) return;
+        event.preventDefault();
+        toggle.click();
+        toggle.focus();
       });
     }
   }

@@ -1,5 +1,12 @@
 # Third-Party Notices
 
+## Local UI fonts
+
+DM Sans and IBM Plex Mono are distributed under the SIL Open Font License 1.1.
+See [DM Sans](adminer-theme/fonts/OFL-DMSans.txt) and
+[IBM Plex Mono](adminer-theme/fonts/OFL-IBMPlexMono.txt). Both licenses are
+also included in the stylesheet installed with the dashboard and Adminer.
+
 ## CaptainCore/do
 
 Portions of `go/` are derived from CaptainCore/do.

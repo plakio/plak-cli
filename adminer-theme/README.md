@@ -8,38 +8,41 @@
 
 ## About
 
-Dark and light themes, toggled from the top-right:
-
-- **Dark** — shell green-black (`#0e110f`), panels (`#151a16`), acid actions (`#b7fa45`).
-- **Light** — paper (`#f5f5f1`), ink borders, acid actions.
-
-Typography uses Outfit and JetBrains Mono in the same roles as Plak's Console dashboard: sans UI and mono metadata. First visits start in dark mode; the toggle persists an explicit choice in `localStorage`.
+The Plak shell uses DM Sans for navigation, controls and headings, and IBM Plex
+Mono for identifiers and SQL. It starts in light mode. The theme switcher
+stores the selected appearance in `plak-adminer-theme` on the Adminer origin.
 
 ## Features
 
-- Plak design tokens for colors, radii, shadows, and type.
-- Plak DB brand treatment in the Adminer sidebar.
-- Explicit light/dark toggle with a sun/moon icon, persisted in `localStorage`.
-- Drag-to-resize sidebar (180–480px), double-click the handle to reset. Width persisted in `localStorage`.
-- Hidden Logout button (Plak's autologin makes it a no-op).
-- Brand title links back to the server home.
-- CSP-safe: all injected scripts use Adminer's `nonce()`.
+- Filter the database or table directory. The row filter searches the current
+  page. Use **Columns and filters** to query the database through Adminer.
+- Search with **Ctrl/⌘ + K**. Open **?** to disable `/`, `?` and `T`.
+- Use **Menu width** to set or reset the sidebar (180–480 px) without dragging.
+  The separator supports Left/Right, Shift for single pixels, Home/End and
+  Enter to reset. Drag and double-click are supported too. The setting is
+  stored in `plak-adminer-menu-width`.
+- On narrow screens the entire drawer scrolls. Close it with the close
+  button or Escape. Wide data grids scroll independently of the page.
+- Native session URLs, database selector, SQL editor, language selector and
+  bulk-operation forms remain owned by Adminer.
 
 ## Usage
 
-Adminer auto-loads any `adminer.css` next to its entry point. Drop both files in:
+`deploy_adminer_theme` in `shared/site/runtime` installs `adminer.css` and
+`adminer.js` next to the local Adminer entry point. `Adminer::head()` loads the
+script using Adminer's CSP nonce. `compile.sh` embeds the WOFF2 files and
+licenses from `fonts/` into `plak-fonts.css`, served locally by both tools.
 
-```bash
-curl -sL "https://raw.githubusercontent.com/plakio/plak-cli/main/adminer-theme/adminer.css" -o adminer.css
-curl -sL "https://raw.githubusercontent.com/plakio/plak-cli/main/adminer-theme/adminer.js"  -o adminer.js
-```
-
-`adminer.js` is loaded via an override on the `Adminer::head()` method — see Plak's `commands/install` for the entry-point PHP that wires it in.
+For another host, use the CSS and JS as the visual reference. The
+`localContext()` function, `.plak-local-context` styles, LOCAL pill, dashboard
+return URL and local logout handling belong to the local installation.
+Supply the host's own session UI and set `--context` to its bar height. Keep
+authentication, authorization and session termination in the host application.
 
 ## Compatibility
 
-- Adminer 5.x (uses the `Adminer\` namespace).
-- Modern browsers — CSS custom properties, `oklch()`, `color-mix()`, pointer events.
+- Tested with Adminer 5.4.2 and 6.3.2 (MariaDB).
+- Modern browsers supporting native dialogs, `inert`, `:has()` and pointer events.
 
 ## License
 

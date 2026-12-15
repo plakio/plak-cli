@@ -138,6 +138,9 @@ echo "$*" >> "$WP_CALLS"
 case "$*" in
     "add dashfail "*) echo 'Error: diagnostic provisioning failure'; exit 1 ;;
     *"core version"*) echo "6.7.1" ;;
+    *"plugin list --field=status"*) printf 'active\ninactive\nmust-use\n' ;;
+    *"theme list"*"--format=count"*) echo 2 ;;
+    *"user list"*"--format=count"*) echo 4 ;;
     *"plugin list"*)
         echo '[{"name":"akismet","title":"Akismet","status":"active","version":"5.3","update":"none","file":"akismet/akismet.php"},{"name":"plak-helper","title":"Plak","status":"must-use","version":"1.0","update":"none","file":"plak-cli-helper.php"}]'
         ;;
@@ -264,7 +267,9 @@ grep -q "const CSRF_TOKEN = '$first_token'" "$tmpdir/first-index" || fail 'first
 grep -q 'class="local-context"' "$tmpdir/first-index" || fail 'dashboard lacks the local context bar'
 grep -q 'class="sidebar"' "$tmpdir/first-index" || fail 'dashboard lacks the panel sidebar'
 grep -q 'Local overview' "$tmpdir/first-index" || fail 'dashboard lacks the local overview heading'
-grep -q 'family=DM+Sans' "$tmpdir/first-index" || fail 'dashboard does not load DM Sans'
+grep -q '/plak-fonts.css?v=' "$tmpdir/first-index" || fail 'dashboard does not load the local fonts'
+grep -q '@font-face .*"DM Sans".*data:font/woff2;base64,d09GMg' "$GUI_DIR/plak-fonts.css" || fail 'dashboard lacks DM Sans'
+grep -q '@font-face .*"IBM Plex Mono".*data:font/woff2;base64,d09GMg' "$GUI_DIR/plak-fonts.css" || fail 'dashboard lacks IBM Plex Mono'
 grep -q 'plak-theme' "$tmpdir/first-index" || fail 'dashboard does not use the shared theme key'
 grep -q 'site-table-head' "$tmpdir/first-index" || fail 'dashboard lacks the sites table header'
 grep -q 'editor-view' "$tmpdir/first-index" || fail 'dashboard lacks the editor picker view'
@@ -348,8 +353,10 @@ grep -q '"success":true' <<<"$post_out" || fail "api.php rejected a valid same-o
 info_out=$(curl -fsS -X POST -H "$host_header" -H 'Origin: https://plak.localhost' \
     -H 'Content-Type: application/json' --data "{\"action\":\"site_info\",\"site_name\":\"demo\",\"csrf\":\"$token\"}" "$base/api.php")
 grep -q '"wp_version":"6.7.1"' <<<"$info_out" || fail "site_info did not report the WP version: $info_out"
+grep -q '"plugins":3,"active_plugins":1,"themes":2,"users":4' <<<"$info_out" || fail 'wrong WordPress summary counters'
 
 # --- Plugin listing omits the remote update check by default ---
+: > "$WP_CALLS"
 plugins_out=$(curl -fsS -X POST -H "$host_header" -H 'Origin: https://plak.localhost' \
     -H 'Content-Type: application/json' --data "{\"action\":\"site_plugins\",\"site_name\":\"demo\",\"csrf\":\"$token\"}" "$base/api.php")
 grep -q '"must-use"' <<<"$plugins_out" || fail "plugin list did not expose the must-use state: $plugins_out"
@@ -589,7 +596,7 @@ grep -q '"success":true' <<< "$add_out" || fail 'manual creation failed'
 grep -q -- '--no-agent' "$WP_CALLS" || fail 'omitted agent option inherited the CLI agent default'
 grep -q "agent: false" "$GUI_DIR/index.php" || fail 'agent preparation is enabled by default in manual form'
 grep -q 'static (no WordPress)' "$GUI_DIR/index.php" || fail 'static site option is missing from the add form'
-grep -q 'x-model="newSite.isStatic"' "$GUI_DIR/index.php" || fail 'static site option is not wired'
+grep -q 'x-model.boolean="newSite.isStatic"' "$GUI_DIR/index.php" || fail 'site type must be passed as a boolean'
 grep -q 'is_static: isStatic' "$GUI_DIR/index.php" || fail 'dashboard add does not send is_static'
 grep -q 'x-text="newSite.output"' "$GUI_DIR/index.php" || fail 'creation error details are hidden from users'
 add_out=$(curl -fsS -X POST -H "$host_header" -H 'Origin: https://plak.localhost' \
@@ -612,6 +619,40 @@ const context = {
 vm.createContext(context);
 for (const match of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) vm.runInContext(match[1], context);
 const dashboard = factory();
+const ui = factory();
+ui.sites = Array.from({length: 7}, (_, i) => ({
+    name: `example-${i}`, domain: `https://example-${i}.localhost`, modified_at: i + 1,
+    type: i === 0 ? 'Static' : 'WordPress', multisite_mode: i === 1 ? 'subdomains' : null,
+}));
+const names = () => Array.from(ui.filteredSites, site => site.name);
+assert.deepEqual(names(), ['example-6', 'example-5', 'example-4', 'example-3', 'example-2']);
+ui.filter = 'example-0';
+assert.deepEqual(names(), ['example-0']);
+ui.typeFilter = 'WordPress';
+assert.deepEqual(names(), []);
+ui.filter = '';
+ui.typeFilter = 'Multisite';
+assert.deepEqual(names(), ['example-1']);
+ui.clearAllFilters();
+ui.view = 'websites';
+assert.equal(names().length, 7);
+assert.equal(names()[0], 'example-0');
+ui.detailSite = ui.sites[0];
+assert.equal(ui.detailSections.some(s => s.key === 'plugins'), false);
+ui.detailSite = ui.sites[1];
+assert.equal(ui.detailSections.some(s => s.key === 'network'), true);
+ui.singleKeys = false;
+let opened = false;
+ui.openPalette = () => { opened = true; };
+const press = (key, ctrlKey = false) => ui.handleShortcuts({
+    key, ctrlKey, target: {tagName: 'A', closest: () => null}, preventDefault() {},
+});
+for (const key of ['g', 's', 'a', 't', '?', '/']) press(key);
+assert.equal(ui.adding || ui.shortcutsOpen || opened, false);
+assert.equal(ui.theme, 'light');
+assert.equal(ui.pendingGo, 0);
+press('k', true);
+assert.equal(opened, true);
 assert.equal(dashboard.newSite.agent, false);
 dashboard.newSite.name = 'manual';
 dashboard.adding = true;
