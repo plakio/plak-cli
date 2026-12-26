@@ -99,8 +99,9 @@ Then check `plak status` again. Stop if the stack is still not ready.
 
 If the user also wants panel resources, connect with `plak connect` and discover
 the personal and shared accounts with `plak panel accounts --json`. Use the
-returned id with `--account ID`; never guess it. Shared purchases and linking
-follow the panel onboarding at `https://plak.io/agent-setup/prompt.md`.
+returned id with `--account ID`; never guess it. For panel sign-in by email,
+MCP setup and shared purchases/linking, follow the unified panel onboarding at
+`https://plak.io/agent-setup/prompt.md` without changing this local site flow.
 
 The universal installer installs/refreshes the global Plak agent skill
 automatically at `~/.agents/skills/plak-cli/SKILL.md`. On Windows, the

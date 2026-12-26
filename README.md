@@ -121,8 +121,12 @@ like the existing `/install` redirect.
 
 The Plak.io/panel onboarding prompt lives at
 `https://plak.io/agent-setup/prompt.md` and maps to
-[agent-setup/panel/prompt.md](agent-setup/panel/prompt.md). It installs the
-CLI, connects the machine to the panel, and verifies the account.
+[agent-setup/panel/prompt.md](agent-setup/panel/prompt.md). It is the unified
+onboarding guide: it detects whether the user starts from the panel (already
+signed in) or from plak.io (no session), signs in or creates the account by
+email when needed, lets the user choose CLI, MCP or both, and verifies the
+connection and account. It also includes the manual connector steps for
+ChatGPT web and Claude web.
 
 The installer and `plak update` use the newest stable `vX.Y.Z` Git tag. They validate the downloaded script against that tag's embedded version and never install unreleased commits from `main`. If the tag cannot be resolved or validated, the existing installation is left untouched. On macOS arm64 the installer uses `/opt/homebrew/bin` only when that directory is already on `PATH`; otherwise it installs to `/usr/local/bin`. If the destination is not on `PATH`, it prints the line to add. See [docs/homebrew.md](docs/homebrew.md#stable-channel-selection-rules) for selection and failure behavior. The universal installer and `plak update` also install/refresh the global Plak agent skill at `~/.agents/skills/plak-cli` (set `PLAK_INSTALL_SKILL=0` to opt out). `plak update` also refreshes the local dashboard, HTML editor and Adminer theme, so the new UI appears without a separate `plak reload`. On Homebrew, `plak update` delegates the CLI update to `brew upgrade plak-cli`, refreshes the global skill and then reloads the UI; `brew upgrade plak-cli` followed by `plak reload` remains the manual path.
 

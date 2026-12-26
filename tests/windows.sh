@@ -30,6 +30,26 @@ for prompt in agent-setup/cli/prompt.md agent-setup/panel/prompt.md; do
     grep -qF '%USERPROFILE%\.agents\skills\plak-cli\SKILL.md' "$prompt" || fail "$prompt lacks Windows global skill path"
 done
 
+for needle in \
+    '/api/v1/agent/login' \
+    '/api/v1/agent/login/status' \
+    '/api/v1/agent/login/cancel' \
+    'pending_email' \
+    'pending_2fa' \
+    'approved' \
+    'cancelled' \
+    'expired' \
+    '{panel}/mcp' \
+    'Sign in with email link' \
+    'PLAK_CLI_ONLY=1' \
+    'plak connect status --json' \
+    'plak connect --domains' \
+    'billing:request' \
+    'get_profile'; do
+    grep -qF "$needle" agent-setup/panel/prompt.md || fail "panel prompt lacks $needle"
+done
+grep -qF 'https://cloud.plak.io' agent-setup/panel/prompt.md || fail "panel prompt lacks default panel origin"
+
 grep -q 'Docker is \*\*not\*\*' docs/windows.md || fail "windows doc lacks Docker clarification"
 grep -q 'Ubuntu 24.04' docs/windows.md || fail "windows doc lacks Ubuntu"
 grep -q 'plak trust' docs/windows.md || fail "windows doc lacks trust"

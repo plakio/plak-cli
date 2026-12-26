@@ -7,7 +7,7 @@ URLs are stable redirects served from each product site.
 | Public URL | Source file |
 | --- | --- |
 | `https://plak.sh/agent-setup/prompt.md` | [`cli/prompt.md`](cli/prompt.md) |
-| `https://plak.io/agent-setup/prompt.md` | [`panel/prompt.md`](panel/prompt.md) |
+| `https://plak.io/agent-setup/prompt.md` | [`panel/prompt.md`](panel/prompt.md) (unified onboarding: panel or plak.io context, email login, CLI/MCP/both) |
 | `https://plak.sh/install.ps1` | [`../install.ps1`](../install.ps1) |
 
 ## Redirects
